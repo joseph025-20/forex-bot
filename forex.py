@@ -230,13 +230,16 @@ def find_recent_fvg(df, lookback=35):
 
 
 def detect_h1_setup(df):
-    """Detect a recent liquidity sweep followed by a CHOCH and nearby zone context.
+    """Detect recent H1 sweep, post-sweep CHOCH and nearby zone context.
 
-    This is a rule-based approximation of discretionary market-structure concepts.
+    Returns both a confirmed setup and partial setup diagnostics. WATCHLIST
+    candidates are informational only and never create trade levels.
     """
     empty = {
-        "direction": None, "reason": "Not enough H1 candles",
-        "sweep": "None", "choch": "None", "zone": "None", "fvg": None
+        "direction": None, "candidate_direction": None,
+        "choch_confirmed": False, "zone_confirmed": False,
+        "reason": "Not enough H1 candles", "sweep": "None",
+        "choch": "None", "zone": "None", "fvg": None
     }
     if len(df) < 60:
         return empty
@@ -249,15 +252,23 @@ def detect_h1_setup(df):
         return empty
 
     sweep_candidates = []
-    sweep_start = max(20, len(d) - 10)
+    # Search a slightly wider recent window so a valid setup is not missed
+    # simply because the sweep happened just over 10 candles ago.
+    sweep_start = max(20, len(d) - 24)
     for i in range(sweep_start, len(d)):
-        prior = d.iloc[i-20:i]
+        prior = d.iloc[max(0, i-20):i]
+        if len(prior) < 10:
+            continue
         prior_high = float(prior["high"].max())
         prior_low = float(prior["low"].min())
         candle = d.iloc[i]
-        if float(candle["low"]) < prior_low and float(candle["close"]) > prior_low:
+        candle_range = max(float(candle["high"] - candle["low"]), 1e-12)
+        # Reject tiny pokes: require a minimum penetration relative to candle range.
+        bull_penetration = prior_low - float(candle["low"])
+        bear_penetration = float(candle["high"]) - prior_high
+        if bull_penetration > 0 and float(candle["close"]) > prior_low and bull_penetration >= candle_range * 0.05:
             sweep_candidates.append({"direction": "BULLISH", "index": i, "level": prior_low})
-        if float(candle["high"]) > prior_high and float(candle["close"]) < prior_high:
+        if bear_penetration > 0 and float(candle["close"]) < prior_high and bear_penetration >= candle_range * 0.05:
             sweep_candidates.append({"direction": "BEARISH", "index": i, "level": prior_high})
 
     sweep = None
@@ -274,8 +285,8 @@ def detect_h1_setup(df):
             if fvg else "No recent FVG detected"
         )
         return {
-            "direction": None,
-            "reason": "Waiting for a clear H1 liquidity sweep",
+            **empty,
+            "reason": "No clear H1 liquidity sweep in the recent 24-candle scan",
             "sweep": "No unambiguous liquidity sweep in the recent H1 candles",
             "choch": "No CHOCH assessed because no clear sweep was found",
             "zone": fvg_text,
@@ -289,7 +300,8 @@ def detect_h1_setup(df):
         f"price swept {sweep['level']:.5f} and closed back through the level"
     )
 
-    # CHOCH must occur after the sweep, not merely somewhere in old history.
+    # Use the nearest confirmed swing before the sweep, then require a later
+    # candle close beyond it. The sweep candle itself cannot confirm CHOCH.
     pre_sweep = d.iloc[:sweep_index].reset_index(drop=True)
     swing_highs, swing_lows = pivot_points(pre_sweep)
     post_sweep = d.iloc[sweep_index + 1:]
@@ -317,14 +329,18 @@ def detect_h1_setup(df):
     recent_highs, recent_lows = pivot_points(structure)
     recent_high = float(recent_highs[-1][1]) if recent_highs else None
     recent_low = float(recent_lows[-1][1]) if recent_lows else None
-    demand_near = recent_low is not None and abs(float(last["close"]) - recent_low) <= atr * 1.5
-    supply_near = recent_high is not None and abs(float(last["close"]) - recent_high) <= atr * 1.5
+    current_price = float(last["close"])
 
+    # Zone context is deliberately approximate. A nearby aligned FVG OR
+    # a nearby relevant swing zone is sufficient context; both are not needed.
+    demand_near = recent_low is not None and abs(current_price - recent_low) <= atr * 2.0
+    supply_near = recent_high is not None and abs(current_price - recent_high) <= atr * 2.0
     fvg_near = bool(
-        fvg and fvg["low"] - atr * 0.5 <= float(last["close"]) <= fvg["high"] + atr * 0.5
+        fvg and fvg["low"] - atr * 0.75 <= current_price <= fvg["high"] + atr * 0.75
     )
     bullish_zone = demand_near or (fvg_near and fvg["direction"] == "BULLISH")
     bearish_zone = supply_near or (fvg_near and fvg["direction"] == "BEARISH")
+    zone_confirmed = bullish_zone if direction == "BULLISH" else bearish_zone
 
     zone_parts = []
     if fvg:
@@ -344,20 +360,28 @@ def detect_h1_setup(df):
 
     if direction == "BULLISH" and choch and bullish_zone:
         return {
-            "direction": "BULLISH",
-            "reason": "H1 bullish liquidity sweep followed by bullish CHOCH and nearby demand/FVG context",
+            "direction": "BULLISH", "candidate_direction": direction,
+            "choch_confirmed": True, "zone_confirmed": True,
+            "reason": "H1 bullish sweep followed by bullish CHOCH and nearby demand/FVG context",
             "sweep": sweep_text, "choch": choch_text, "zone": zone_text, "fvg": fvg
         }
     if direction == "BEARISH" and choch and bearish_zone:
         return {
-            "direction": "BEARISH",
-            "reason": "H1 bearish liquidity sweep followed by bearish CHOCH and nearby supply/FVG context",
+            "direction": "BEARISH", "candidate_direction": direction,
+            "choch_confirmed": True, "zone_confirmed": True,
+            "reason": "H1 bearish sweep followed by bearish CHOCH and nearby supply/FVG context",
             "sweep": sweep_text, "choch": choch_text, "zone": zone_text, "fvg": fvg
         }
 
+    missing = []
+    if not choch:
+        missing.append("CHOCH")
+    if not zone_confirmed:
+        missing.append("aligned nearby zone/FVG")
     return {
-        "direction": None,
-        "reason": "H1 sweep found, but CHOCH and nearby zone/FVG conditions are not all confirmed",
+        "direction": None, "candidate_direction": direction,
+        "choch_confirmed": bool(choch), "zone_confirmed": bool(zone_confirmed),
+        "reason": "H1 partial " + direction.lower() + " setup; still waiting for " + " and ".join(missing),
         "sweep": sweep_text, "choch": choch_text, "zone": zone_text, "fvg": fvg
     }
 
@@ -676,21 +700,39 @@ def analyze_pair(pair_name, base, quote):
         )
 
     decision = "HOLD"
-    decision_reason = "Wait: the complete multi-timeframe conditions are not aligned."
+    decision_reason = "No sufficiently developed setup yet; continue monitoring."
+    candidate_direction = h1.get("candidate_direction")
+
     if h4_direction == "BULLISH" and confirmation_direction == "BULLISH" and confirmed:
         decision = "BUY"
-        decision_reason = "H4 bullish direction + H1 bullish sweep/CHOCH/zone + lower-timeframe bullish engulfing."
+        decision_reason = "H4 bullish direction + confirmed H1 bullish sweep/CHOCH/zone + lower-timeframe bullish engulfing."
     elif h4_direction == "BEARISH" and confirmation_direction == "BEARISH" and confirmed:
         decision = "SELL"
-        decision_reason = "H4 bearish direction + H1 bearish sweep/CHOCH/zone + lower-timeframe bearish engulfing."
-    elif confirmation_direction and h4_direction not in (confirmation_direction, "UNKNOWN"):
-        decision_reason = "H1 setup conflicts with H4 direction; stand aside."
-    elif confirmation_direction and not confirmed:
-        decision_reason = "H1 setup found, but wait for M30/M5 engulfing confirmation."
+        decision_reason = "H4 bearish direction + confirmed H1 bearish sweep/CHOCH/zone + lower-timeframe bearish engulfing."
+    elif confirmation_direction and h4_direction == confirmation_direction and not confirmed:
+        decision = "WATCHLIST"
+        decision_reason = "H4 and H1 setup align; wait for a matching M30/M5 engulfing confirmation."
+    elif candidate_direction and h4_direction == candidate_direction and (
+        h1.get("choch_confirmed") or h1.get("zone_confirmed")
+    ):
+        decision = "WATCHLIST"
+        waiting_for = []
+        if not h1.get("choch_confirmed"):
+            waiting_for.append("H1 CHOCH")
+        if not h1.get("zone_confirmed"):
+            waiting_for.append("nearby aligned supply/demand or FVG context")
+        decision_reason = (
+            f"H4 and H1 {candidate_direction.lower()} direction align; "
+            f"early setup only. Still waiting for " + " and ".join(waiting_for) + "."
+        )
+    elif candidate_direction and h4_direction not in (candidate_direction, "UNKNOWN", "RANGING/UNCLEAR"):
+        decision_reason = "H1 sweep candidate conflicts with H4 direction; stand aside."
     elif h4_direction == "RANGING/UNCLEAR":
         decision_reason = "H4 direction is unclear; wait rather than force a trade."
+    elif not h1["direction"] and not h1.get("candidate_direction"):
+        decision_reason = "No recent H1 liquidity sweep candidate; continue monitoring."
     elif not h1["direction"]:
-        decision_reason = "No complete H1 liquidity-sweep + CHOCH + zone/FVG setup yet."
+        decision_reason = "H1 has a partial setup, but it does not yet align with H4 or lacks enough confirmation."
 
     # Retain the original D1 indicator score and historical baseline as background only.
     d1_score = {"label": "Unavailable", "score": 0, "reasons": [], "stats": {"trades": 0}}
@@ -790,6 +832,7 @@ def build_report():
         "Strategy: H4 direction -> H1 setup -> M30/M5 entry confirmation\n",
         "D1 is background context only; its indicators do not trigger entries. This report does not place trades.\n",
         "Entry requires H4 direction + H1 sweep/CHOCH/zone + M30 or M5 engulfing confirmation.\n",
+        "WATCHLIST means a developing setup only; it is not an entry signal and has no trade levels.\\n",
         "News sentiment is supporting context only and cannot create an entry by itself.\n",
         f"Account assumption: ${ACCOUNT_SIZE:.2f}; risk setting: {RISK_PER_TRADE_PCT * 100:.2f}% (${ACCOUNT_SIZE * RISK_PER_TRADE_PCT:.2f})\n",
         "=" * 65 + "\n\n",
