@@ -385,6 +385,142 @@ def detect_h1_setup(df):
         "sweep": sweep_text, "choch": choch_text, "zone": zone_text, "fvg": fvg
     }
 
+
+def detect_h1_advanced_setups(df, lookback=36):
+    """Detect separate continuation and supporting reversal context on H1.
+
+    These are rule-based approximations, not institutional order-flow data.
+    A liquidity run is treated as a breakout that holds beyond a prior range;
+    SBR/RBS requires a later retest and close on the breakout side.
+    """
+    result = {
+        "continuation_direction": None,
+        "liquidity_run": "No confirmed liquidity run",
+        "bos": "No recent H1 BOS",
+        "retest": "No SBR/RBS retest confirmed",
+        "qml_direction": None,
+        "qml": "No clear QML structure detected",
+        "fakeout": "No separate fakeout detected",
+        "continuation_confirmed": False,
+        "continuation_level": None,
+    }
+    if df is None or len(df) < 60:
+        return result
+
+    d = df.reset_index(drop=True)
+    start = max(20, len(d) - lookback)
+    candidates = []
+
+    # Break of a recent 20-candle range. A close outside is BOS; a later
+    # successful retest of that same level is the SBR/RBS confirmation.
+    for i in range(start, len(d)):
+        prior = d.iloc[max(0, i - 20):i]
+        if len(prior) < 15:
+            continue
+        prior_high = float(prior["high"].max())
+        prior_low = float(prior["low"].min())
+        candle = d.iloc[i]
+        close = float(candle["close"])
+        if close > prior_high and float(d.iloc[i - 1]["close"]) <= prior_high:
+            candidates.append({"direction": "BULLISH", "index": i, "level": prior_high})
+        elif close < prior_low and float(d.iloc[i - 1]["close"]) >= prior_low:
+            candidates.append({"direction": "BEARISH", "index": i, "level": prior_low})
+
+    if candidates:
+        br = candidates[-1]
+        direction, idx, level = br["direction"], br["index"], br["level"]
+        result["continuation_direction"] = direction
+        result["continuation_level"] = level
+        result["bos"] = f"{direction} BOS: H1 candle closed beyond {level:.5f}"
+        body = abs(float(d.iloc[idx]["close"]) - float(d.iloc[idx]["open"]))
+        candle_range = max(float(d.iloc[idx]["high"]) - float(d.iloc[idx]["low"]), 1e-12)
+        held = False
+        for j in range(idx + 1, len(d)):
+            c = d.iloc[j]
+            if direction == "BULLISH" and float(c["close"]) > level:
+                held = True
+            elif direction == "BEARISH" and float(c["close"]) < level:
+                held = True
+        if held and body / candle_range >= 0.25:
+            result["liquidity_run"] = (
+                f"Possible {direction.lower()} liquidity run: breakout held beyond {level:.5f}"
+            )
+        else:
+            result["liquidity_run"] = (
+                f"{direction} breakout at {level:.5f}, but follow-through is not yet convincing"
+            )
+
+        # Retest must occur after the breakout; tolerance adapts to H1 ATR.
+        atr_series = add_indicators(d)["ATR14"]
+        atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+        tolerance = max(atr * 0.20, abs(level) * 0.00005)
+        retested = False
+        for j in range(idx + 1, len(d)):
+            c = d.iloc[j]
+            if direction == "BULLISH":
+                touched = float(c["low"]) <= level + tolerance
+                held_side = float(c["close"]) > level
+                label = "RBS"
+            else:
+                touched = float(c["high"]) >= level - tolerance
+                held_side = float(c["close"]) < level
+                label = "SBR"
+            if touched and held_side:
+                retested = True
+                break
+        if retested:
+            result["retest"] = f"{label} confirmed: breakout level {level:.5f} was retested and held"
+            result["continuation_confirmed"] = bool(held and body / candle_range >= 0.25)
+        else:
+            result["retest"] = f"Waiting for a valid {('RBS' if direction == 'BULLISH' else 'SBR')} retest of {level:.5f}"
+
+    # Fakeout: a recent wick pierces a prior range boundary but closes back inside.
+    # This overlaps conceptually with a liquidity sweep, so it is diagnostic only.
+    fakeouts = []
+    for i in range(max(20, len(d) - 12), len(d)):
+        prior = d.iloc[max(0, i - 20):i]
+        if len(prior) < 10:
+            continue
+        ph, pl = float(prior["high"].max()), float(prior["low"].min())
+        c = d.iloc[i]
+        if float(c["high"]) > ph and float(c["close"]) < ph:
+            fakeouts.append(f"Bearish upside fakeout above {ph:.5f}, close returned below")
+        if float(c["low"]) < pl and float(c["close"]) > pl:
+            fakeouts.append(f"Bullish downside fakeout below {pl:.5f}, close returned above")
+    if fakeouts:
+        result["fakeout"] = fakeouts[-1]
+
+    # Conservative QML heuristic from alternating confirmed pivots.
+    highs, lows = pivot_points(d.tail(100).reset_index(drop=True))
+    pivots = [(i, "H", p) for i, p in highs] + [(i, "L", p) for i, p in lows]
+    pivots.sort(key=lambda x: x[0])
+    # Compress adjacent same-type pivots, keeping the more extreme one.
+    compressed = []
+    for item in pivots:
+        if compressed and compressed[-1][1] == item[1]:
+            old = compressed[-1]
+            more_extreme = (item[2] > old[2]) if item[1] == "H" else (item[2] < old[2])
+            if more_extreme:
+                compressed[-1] = item
+        else:
+            compressed.append(item)
+    if len(compressed) >= 5:
+        p = compressed[-5:]
+        types = "".join(x[1] for x in p)
+        vals = [x[2] for x in p]
+        if types == "HLHLH":
+            # Higher high, lower low, then lower high: bearish QML candidate.
+            if vals[2] > vals[0] and vals[3] < vals[1] and vals[4] < vals[2]:
+                result["qml_direction"] = "BEARISH"
+                result["qml"] = "Potential bearish QML structure; require rejection/CHOCH confirmation"
+        elif types == "LHLHL":
+            if vals[2] < vals[0] and vals[3] > vals[1] and vals[4] > vals[2]:
+                result["qml_direction"] = "BULLISH"
+                result["qml"] = "Potential bullish QML structure; require rejection/CHOCH confirmation"
+
+    return result
+
+
 def is_bullish_engulfing(df):
     if len(df) < 2:
         return False
@@ -692,7 +828,15 @@ def analyze_pair(pair_name, base, quote):
 
     h4_direction, h4_reason = market_direction(frames["H4"])
     h1 = detect_h1_setup(frames["H1"])
-    confirmation_direction = h1["direction"]
+    advanced = detect_h1_advanced_setups(frames["H1"])
+
+    # Separate reversal and continuation pathways; do not count one sweep twice.
+    setup_type = "REVERSAL" if h1.get("direction") else "NONE"
+    confirmation_direction = h1.get("direction")
+    if not confirmation_direction and advanced.get("continuation_confirmed"):
+        confirmation_direction = advanced.get("continuation_direction")
+        setup_type = "CONTINUATION"
+
     confirmed, confirmation_text, confirmation_entry = (False, "H1 setup not present", None)
     if confirmation_direction:
         confirmed, confirmation_text, confirmation_entry = lower_timeframe_confirmation(
@@ -705,13 +849,40 @@ def analyze_pair(pair_name, base, quote):
 
     if h4_direction == "BULLISH" and confirmation_direction == "BULLISH" and confirmed:
         decision = "BUY"
-        decision_reason = "H4 bullish direction + confirmed H1 bullish sweep/CHOCH/zone + lower-timeframe bullish engulfing."
+        decision_reason = (
+            "H4 bullish + H1 BOS/liquidity run/RBS retest + M30/M5 confirmation."
+            if setup_type == "CONTINUATION" else
+            "H4 bullish + H1 sweep/CHOCH/zone + M30/M5 confirmation."
+        )
     elif h4_direction == "BEARISH" and confirmation_direction == "BEARISH" and confirmed:
         decision = "SELL"
-        decision_reason = "H4 bearish direction + confirmed H1 bearish sweep/CHOCH/zone + lower-timeframe bearish engulfing."
+        decision_reason = (
+            "H4 bearish + H1 BOS/liquidity run/SBR retest + M30/M5 confirmation."
+            if setup_type == "CONTINUATION" else
+            "H4 bearish + H1 sweep/CHOCH/zone + M30/M5 confirmation."
+        )
+    elif (confirmation_direction and h4_direction not in ("UNKNOWN", "RANGING/UNCLEAR")
+          and confirmation_direction != h4_direction and confirmed):
+        # Countertrend reversals need all existing checks plus a matching QML.
+        if (setup_type == "REVERSAL" and h1.get("choch_confirmed")
+                and h1.get("zone_confirmed")
+                and advanced.get("qml_direction") == confirmation_direction):
+            decision = "BUY" if confirmation_direction == "BULLISH" else "SELL"
+            decision_reason = (
+                "Countertrend reversal: sweep + CHOCH + aligned zone + matching QML "
+                "+ M30/M5 confirmation. Demo validation is especially important."
+            )
+        else:
+            decision = "WATCHLIST"
+            decision_reason = "Setup conflicts with H4; wait for stronger countertrend evidence including matching QML."
     elif confirmation_direction and h4_direction == confirmation_direction and not confirmed:
         decision = "WATCHLIST"
         decision_reason = "H4 and H1 setup align; wait for a matching M30/M5 engulfing confirmation."
+    elif (advanced.get("continuation_direction") == h4_direction
+          and advanced.get("continuation_direction") is not None
+          and not advanced.get("continuation_confirmed")):
+        decision = "WATCHLIST"
+        decision_reason = "H4 and H1 BOS align; waiting for a valid SBR/RBS retest and M30/M5 confirmation."
     elif candidate_direction and h4_direction == candidate_direction and (
         h1.get("choch_confirmed") or h1.get("zone_confirmed")
     ):
@@ -784,6 +955,8 @@ def analyze_pair(pair_name, base, quote):
         "h4_reason": h4_reason,
         "d1_context": d1_context,
         "h1": h1,
+        "advanced": advanced,
+        "setup_type": setup_type,
         "confirmation": confirmation_text,
         "decision": decision,
         "decision_reason": decision_reason,
@@ -831,7 +1004,7 @@ def build_report():
         f"MULTI-TIMEFRAME FOREX REPORT — {stamp}\n",
         "Strategy: H4 direction -> H1 setup -> M30/M5 entry confirmation\n",
         "D1 is background context only; its indicators do not trigger entries. This report does not place trades.\n",
-        "Entry requires H4 direction + H1 sweep/CHOCH/zone + M30 or M5 engulfing confirmation.\n",
+        "Reversal: sweep + CHOCH + zone; continuation: BOS + liquidity run + SBR/RBS retest; both require M30/M5 confirmation.\n",
         "WATCHLIST means a developing setup only; it is not an entry signal and has no trade levels.\\n",
         "News sentiment is supporting context only and cannot create an entry by itself.\n",
         f"Account assumption: ${ACCOUNT_SIZE:.2f}; risk setting: {RISK_PER_TRADE_PCT * 100:.2f}% (${ACCOUNT_SIZE * RISK_PER_TRADE_PCT:.2f})\n",
@@ -855,6 +1028,12 @@ def build_report():
             lines.append(f"  H1 CHOCH: {result['h1']['choch']}\n")
             lines.append(f"  H1 supply/demand and FVG context: {result['h1']['zone']}\n")
             lines.append(f"  H1 setup assessment: {result['h1']['reason']}\n")
+            lines.append(f"  H1 BOS: {result['advanced']['bos']}\n")
+            lines.append(f"  H1 liquidity run: {result['advanced']['liquidity_run']}\n")
+            lines.append(f"  H1 SBR/RBS retest: {result['advanced']['retest']}\n")
+            lines.append(f"  H1 QML context: {result['advanced']['qml']}\n")
+            lines.append(f"  H1 fakeout check: {result['advanced']['fakeout']}\n")
+            lines.append(f"  Setup type: {result['setup_type']}\n")
             lines.append(f"  M30/M5 confirmation: {result['confirmation']}\n")
             lines.append(f"  News sentiment: {sentiment_label(result['news_score'])}\n")
             lines.append(f"  FINAL DECISION: {result['decision']}\n")
@@ -871,7 +1050,7 @@ def build_report():
                 elif result["lots"] == 0:
                     lines.append("    Note: calculated size is below the 0.01 minimum or conversion data is unavailable; it was not rounded up because that could exceed your risk limit.\n")
             else:
-                lines.append("  Trade plan: None — no entry levels generated while decision is HOLD.\n")
+                lines.append("  Trade plan: None — no entry levels generated for HOLD/WATCHLIST.\n")
             stats = result["d1_score"].get("stats", {})
             if stats and stats.get("trades", 0) > 0:
                 lines.append("  D1 baseline backtest (NOT a backtest of the new H4/H1/M30/M5 strategy):\n")
