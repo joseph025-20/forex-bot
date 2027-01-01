@@ -377,6 +377,151 @@ def detect_supply_demand(h1):
     return {"demand": demand, "supply": supply}
 
 
+
+def detect_liquidity_pools(h1):
+    d = h1.tail(120).reset_index(drop=True)
+    highs, lows = pivots(d)
+    atr = add_atr(d).iloc[-1].get("ATR", np.nan) if len(d) else np.nan
+    tolerance = max(float(atr) * 0.12, 1e-8) if np.isfinite(atr) else 1e-8
+    equal_highs = []
+    equal_lows = []
+    for points, output in ((highs, equal_highs), (lows, equal_lows)):
+        for i in range(len(points)):
+            for j in range(i + 1, len(points)):
+                if abs(points[i][1] - points[j][1]) <= tolerance:
+                    output.append((points[i][1] + points[j][1]) / 2)
+    last = float(d.iloc[-1]["close"])
+    above = min((x for x in equal_highs if x > last), default=None)
+    below = max((x for x in equal_lows if x < last), default=None)
+    daily = d.set_index("date").resample("1D").agg({"high": "max", "low": "min"}).dropna()
+    previous_day_high = float(daily.iloc[-2]["high"]) if len(daily) >= 2 else None
+    previous_day_low = float(daily.iloc[-2]["low"]) if len(daily) >= 2 else None
+    return {
+        "equal_high": round(float(above), 6) if above is not None else None,
+        "equal_low": round(float(below), 6) if below is not None else None,
+        "previous_day_high": previous_day_high,
+        "previous_day_low": previous_day_low,
+        "text": f"Buy-side pool near {above:.5f}" if above is not None else "No clear equal-high pool above price",
+        "sell_text": f"Sell-side pool near {below:.5f}" if below is not None else "No clear equal-low pool below price",
+        "previous_day_text": f"Previous day high {previous_day_high:.5f}; low {previous_day_low:.5f}" if previous_day_high is not None else "Previous-day levels unavailable"
+    }
+
+
+def detect_displacement(h1):
+    d = add_atr(h1).reset_index(drop=True)
+    if len(d) < 20:
+        return {"direction": None, "text": "Insufficient candles"}
+    row = d.iloc[-1]
+    atr = row.get("ATR", np.nan)
+    if not np.isfinite(atr) or atr <= 0:
+        return {"direction": None, "text": "ATR unavailable"}
+    body = abs(float(row["close"] - row["open"]))
+    candle_range = max(float(row["high"] - row["low"]), 1e-12)
+    if body >= atr * 1.2 and body / candle_range >= 0.65:
+        direction = "BULLISH" if row["close"] > row["open"] else "BEARISH"
+        return {"direction": direction, "text": f"{direction} displacement candle; body {body / atr:.2f} ATR"}
+    return {"direction": None, "text": "No strong displacement on latest H1 candle"}
+
+
+def detect_order_block_breaker(h1):
+    d = add_atr(h1).reset_index(drop=True)
+    result = {"order_block": None, "breaker": None, "text": "No fresh order block or breaker identified"}
+    if len(d) < 25:
+        return result
+    start = max(5, len(d) - 18)
+    for i in range(len(d) - 1, start - 1, -1):
+        row = d.iloc[i]
+        atr = row.get("ATR", np.nan)
+        if not np.isfinite(atr) or atr <= 0:
+            continue
+        body = abs(float(row["close"] - row["open"]))
+        if body < atr * 1.2:
+            continue
+        direction = "BULLISH" if row["close"] > row["open"] else "BEARISH"
+        prior = d.iloc[max(0, i - 5):i]
+        opposite = prior[prior.apply(lambda x: x["close"] < x["open"] if direction == "BULLISH" else x["close"] > x["open"], axis=1)]
+        if opposite.empty:
+            continue
+        candle = opposite.iloc[-1]
+        zone = {"low": float(candle["low"]), "high": float(candle["high"]), "direction": direction}
+        later = d.iloc[i + 1:]
+        invalid = (later["close"] < zone["low"]).any() if direction == "BULLISH" else (later["close"] > zone["high"]).any()
+        if invalid:
+            result["breaker"] = {**zone, "direction": "BEARISH" if direction == "BULLISH" else "BULLISH"}
+            result["text"] = "Former order block invalidated; potential breaker block"
+        else:
+            result["order_block"] = zone
+            result["text"] = f"Potential {direction.lower()} order block identified"
+        return result
+    return result
+
+
+def detect_premium_discount(h1):
+    d = h1.tail(50)
+    if len(d) < 10:
+        return {"zone": "UNKNOWN", "position": None, "text": "Insufficient range data"}
+    high = float(d["high"].max())
+    low = float(d["low"].min())
+    current = float(d.iloc[-1]["close"])
+    midpoint = (high + low) / 2
+    position = (current - low) / max(high - low, 1e-12)
+    zone = "DISCOUNT" if current < midpoint else "PREMIUM"
+    return {"zone": zone, "position": round(position * 100, 1), "midpoint": midpoint,
+            "text": f"Price in {zone.lower()} half of recent H1 range ({position * 100:.1f}% from range low)"}
+
+
+def detect_session_liquidity(h1):
+    if h1.empty:
+        return {"session": "UNKNOWN", "text": "No session data"}
+    stamp = pd.Timestamp(h1.iloc[-1]["date"])
+    hour = stamp.hour
+    if 0 <= hour < 7:
+        session_name = "ASIAN"
+    elif 7 <= hour < 12:
+        session_name = "LONDON"
+    elif 12 <= hour < 16:
+        session_name = "NEW YORK / LONDON OVERLAP"
+    elif 16 <= hour < 21:
+        session_name = "NEW YORK"
+    else:
+        session_name = "QUIET / ROLLOVER"
+    day = stamp.floor("D")
+    asia = h1[(h1["date"] >= day) & (h1["date"] < day + pd.Timedelta(hours=7))]
+    current = float(h1.iloc[-1]["close"])
+    note = f"Current UTC session: {session_name}"
+    if len(asia) >= 3 and hour >= 7:
+        ah, al = float(asia["high"].max()), float(asia["low"].min())
+        london_ny = h1[(h1["date"] >= day + pd.Timedelta(hours=7)) & (h1["date"] <= stamp)].tail(10)
+        swept_high = not london_ny.empty and float(london_ny["high"].max()) > ah and current < ah
+        swept_low = not london_ny.empty and float(london_ny["low"].min()) < al and current > al
+        if swept_high:
+            note += "; possible bearish Judas-style sweep above Asian high and return inside"
+        elif swept_low:
+            note += "; possible bullish Judas-style sweep below Asian low and return inside"
+        elif current > ah:
+            note += "; price above today's Asian range"
+        elif current < al:
+            note += "; price below today's Asian range"
+        else:
+            note += "; price remains inside today's Asian range"
+        return {"session": session_name, "asia_high": ah, "asia_low": al,
+                "judas_direction": "BEARISH" if swept_high else "BULLISH" if swept_low else None,
+                "text": note}
+    return {"session": session_name, "text": note}
+
+
+def detect_inducement(h1, pools):
+    if len(h1) < 25:
+        return {"direction": None, "text": "Insufficient data for inducement check"}
+    recent = h1.tail(12)
+    last = recent.iloc[-1]
+    direction = None
+    if pools.get("equal_low") is not None and float(last["low"]) < pools["equal_low"] and float(last["close"]) > pools["equal_low"]:
+        direction = "BULLISH"
+    elif pools.get("equal_high") is not None and float(last["high"]) > pools["equal_high"] and float(last["close"]) < pools["equal_high"]:
+        direction = "BEARISH"
+    return {"direction": direction, "text": f"Potential {direction.lower()} inducement sweep" if direction else "No fresh inducement sweep confirmed"}
+
 def detect_sweep_choch(h1):
     result = {"direction": None, "sweep": "No recent sweep", "choch": "No CHOCH", "level": None,
               "extreme": None, "fvg": None, "zone": None, "age": None}
@@ -528,14 +673,82 @@ def analyze_frames(frames, pair):
         candidates.append(("CONTINUATION", continuation["direction"], continuation))
     qml = detect_qml(h1)
     zones = detect_supply_demand(h1)
+    pools = detect_liquidity_pools(h1)
+    displacement = detect_displacement(h1)
+    blocks = detect_order_block_breaker(h1)
+    premium_discount = detect_premium_discount(h1)
+    session = detect_session_liquidity(h1)
+    inducement = detect_inducement(h1, pools)
     if not candidates:
-        return {"pair": pair, "decision": "HOLD", "reason": "No confirmed H1 reversal or continuation setup",
+        pending_direction = None
+        pending_score = 0
+        pending_reasons = []
+        if continuation.get("level") is not None and "BOS close beyond" in continuation.get("bos", ""):
+            pending_direction = "BULLISH" if continuation["bos"].startswith("BULLISH") else "BEARISH"
+            pending_score += 30
+            pending_reasons.append("H1 BOS identified")
+            if "retest confirmed" in continuation.get("retest", ""):
+                pending_score += 20
+                pending_reasons.append("SBR/RBS retest confirmed")
+            else:
+                pending_reasons.append("SBR/RBS retest still pending")
+            if h4_dir == pending_direction:
+                pending_score += 10
+                pending_reasons.append("H4 structure aligned")
+            elif h4_dir == "RANGING":
+                pending_score += 5
+                pending_reasons.append("H4 ranging context")
+            if qml.get("direction") == pending_direction:
+                pending_score += 8
+                pending_reasons.append("QML direction agrees")
+            if inducement.get("direction") == pending_direction:
+                pending_score += 10
+                pending_reasons.append("Inducement/liquidity sweep agrees")
+            if displacement.get("direction") == pending_direction:
+                pending_score += 8
+                pending_reasons.append("Directional displacement detected")
+            block = blocks.get("order_block") or blocks.get("breaker")
+            if block and block.get("direction") == pending_direction:
+                pending_score += 5
+                pending_reasons.append("Directional order block/breaker zone identified")
+            if premium_discount.get("zone") == ("DISCOUNT" if pending_direction == "BULLISH" else "PREMIUM"):
+                pending_score += 5
+                pending_reasons.append("Premium/discount location supports direction")
+            zone = zones.get("demand") if pending_direction == "BULLISH" else zones.get("supply")
+            if zone:
+                pending_score += 5
+                pending_reasons.append("Directional supply/demand zone identified")
+            m15_ok, m15_text = candle_confirmation(m15.tail(3).reset_index(drop=True), pending_direction)
+            m5_ok, m5_text = candle_confirmation(m5, pending_direction)
+            if m15_ok:
+                pending_score += 10
+                pending_reasons.append("M15 confirmation")
+            if m5_ok:
+                pending_score += 15
+                pending_reasons.append("M5 confirmation")
+            pending_score = min(100, pending_score)
+            reason = "; ".join(pending_reasons)
+            decision = "WATCHLIST"
+        elif reversal.get("sweep", "No recent sweep") != "No recent sweep":
+            pending_score = 20
+            reason = "Liquidity sweep detected, but CHOCH is not confirmed"
+            decision = "WATCHLIST"
+        else:
+            reason = "No active H1 reversal or continuation event"
+            decision = "HOLD"
+        return {"pair": pair, "decision": decision, "reason": reason,
                 "h4_direction": h4_dir, "h4_reason": h4_text, "reversal": reversal,
                 "continuation": continuation, "qml": qml, "zones": zones,
-                "score": 0, "entry": None, "stop": None,
-                "target": None, "lot": 0, "risk_usd": 0, "as_of": str(m5.iloc[-1]["date"])}
+                "pools": pools, "displacement": displacement, "blocks": blocks,
+                "premium_discount": premium_discount, "session": session, "inducement": inducement,
+                "score": pending_score if decision == "WATCHLIST" else None,
+                "score_label": "Setup development score; not a probability" if decision == "WATCHLIST" else "Not scored",
+                "entry": None, "stop": None, "target": None, "lot": 0, "risk_usd": 0,
+                "as_of": str(m5.iloc[-1]["date"])}
 
     best = None
+    highest_candidate_score = 0
+    highest_candidate_details = None
     for kind, direction, setup in candidates:
         score = 0
         reasons = []
@@ -552,11 +765,24 @@ def analyze_frames(frames, pair):
             score += 25
             reasons.append("Liquidity sweep and CHOCH")
             if setup.get("fvg"):
-                score += 10
+                score += 8
                 reasons.append("Unfilled directional FVG")
         else:
             score += 25
             reasons.append("BOS and SBR/RBS retest")
+        if inducement.get("direction") == direction:
+            score += 8
+            reasons.append("Inducement/liquidity evidence agrees")
+        if displacement.get("direction") == direction:
+            score += 8
+            reasons.append("Directional displacement")
+        block = blocks.get("order_block") or blocks.get("breaker")
+        if block and block.get("direction") == direction:
+            score += 5
+            reasons.append("Order block/breaker confluence")
+        if premium_discount.get("zone") == ("DISCOUNT" if direction == "BULLISH" else "PREMIUM"):
+            score += 5
+            reasons.append("Premium/discount location supports direction")
         m15_ok, m15_text = candle_confirmation(m15.tail(3).reset_index(drop=True), direction)
         m5_ok, m5_text = candle_confirmation(m5, direction)
         if m15_ok:
@@ -565,16 +791,38 @@ def analyze_frames(frames, pair):
         if m5_ok:
             score += 25
             reasons.append("M5 confirmation")
+        if qml.get("direction") == direction:
+            score += 5
+            reasons.append("QML structure supports direction")
+        zone = zones.get("demand") if direction == "BULLISH" else zones.get("supply")
+        if zone:
+            reasons.append("Relevant supply/demand zone mapped")
+            score += 3
+        score = min(100, score)
+        candidate = (score, kind, direction, setup, reasons, m15_ok, m15_text, m5_text)
+        if score > highest_candidate_score:
+            highest_candidate_score = score
+            highest_candidate_details = candidate
         if score >= 70 and m5_ok:
-            candidate = (score, kind, direction, setup, reasons, m15_ok, m15_text, m5_text)
             if best is None or candidate[0] > best[0]:
                 best = candidate
 
     if best is None:
-        return {"pair": pair, "decision": "WATCHLIST", "reason": "Setup developing; confirmation or score threshold not met",
+        pending = highest_candidate_details
+        return {"pair": pair, "decision": "WATCHLIST", "reason": "Setup detected but entry confirmation or minimum quality threshold is not met",
                 "h4_direction": h4_dir, "h4_reason": h4_text, "reversal": reversal,
-                "continuation": continuation, "qml": qml, "zones": zones, "score": 0, "entry": None, "stop": None,
-                "target": None, "lot": 0, "risk_usd": 0, "as_of": str(m5.iloc[-1]["date"])}
+                "continuation": continuation, "qml": qml, "zones": zones,
+                "pools": pools, "displacement": displacement, "blocks": blocks,
+                "premium_discount": premium_discount, "session": session, "inducement": inducement,
+                "score": highest_candidate_score,
+                "score_label": "Setup development score; not a probability",
+                "pending_setup": pending[1] if pending else None,
+                "pending_direction": pending[2] if pending else None,
+                "pending_reasons": pending[4] if pending else [],
+                "m15_confirmation": pending[6] if pending else "Unavailable",
+                "m5_confirmation": pending[7] if pending else "Unavailable",
+                "entry": None, "stop": None, "target": None, "lot": 0,
+                "risk_usd": 0, "as_of": str(m5.iloc[-1]["date"])}
 
     score, kind, direction, setup, reasons, m15_ok, m15_text, m5_text = best
     entry = float(m5.iloc[-1]["close"])
@@ -623,7 +871,9 @@ def analyze_frames(frames, pair):
     return {
         "pair": pair, "decision": decision, "reason": reason, "h4_direction": h4_dir,
         "h4_reason": h4_text, "reversal": reversal, "continuation": continuation,
-        "qml": qml, "zones": zones, "setup_type": kind, "direction": direction, "score": score, "entry": entry,
+        "qml": qml, "zones": zones, "pools": pools, "displacement": displacement,
+        "blocks": blocks, "premium_discount": premium_discount, "session": session,
+        "inducement": inducement, "setup_type": kind, "direction": direction, "score": score, "entry": entry,
         "stop": float(stop), "target": float(target), "rr": MIN_RR, "lot": float(lot),
         "risk_usd": estimated_risk, "risk_budget": risk_budget, "as_of": str(m5.iloc[-1]["date"]),
         "m15_confirmation": m15_text, "m5_confirmation": m5_text
@@ -732,13 +982,19 @@ def live_report():
                 f"H1 QML: {result.get('qml', {}).get('text', 'Unavailable')}",
                 f"H1 demand zone: {result.get('zones', {}).get('demand') or 'Not identified'}",
                 f"H1 supply zone: {result.get('zones', {}).get('supply') or 'Not identified'}",
+                f"Liquidity pools: {result.get('pools', {}).get('text', 'Unavailable')} | {result.get('pools', {}).get('sell_text', '')} | {result.get('pools', {}).get('previous_day_text', '')}",
+                f"Inducement: {result.get('inducement', {}).get('text', 'Unavailable')}",
+                f"Displacement: {result.get('displacement', {}).get('text', 'Unavailable')}",
+                f"Order block / breaker: {result.get('blocks', {}).get('text', 'Unavailable')}",
+                f"Premium / discount: {result.get('premium_discount', {}).get('text', 'Unavailable')}",
+                f"Session liquidity: {result.get('session', {}).get('text', 'Unavailable')}",
                 f"Reversal: {result['reversal']['sweep']} | {result['reversal']['choch']}",
                 f"Reversal zone/FVG: {result['reversal'].get('fvg') or 'No aligned unfilled FVG'}",
                 f"Continuation: {result['continuation']['bos']} | {result['continuation']['retest']}",
                 f"Liquidity run: {result['continuation']['liquidity_run']}",
                 f"Fakeout: {result['continuation']['fakeout']}",
                 f"News: {news_text(sentiment)}",
-                f"DECISION: {result['decision']} | Setup score: {result.get('score', 0)}/100",
+                f"DECISION: {result['decision']} | {result.get('score_label', 'Setup development score; not a probability')}: {str(result.get('score')) + '/100' if result.get('score') is not None else 'Not scored'}",
                 f"Reason: {result['reason']}"
             ])
             if result.get("entry") is not None and result["decision"] in ("BUY", "SELL"):
