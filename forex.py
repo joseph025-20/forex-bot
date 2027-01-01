@@ -1,1206 +1,1405 @@
+#!/usr/bin/env python3
 import argparse
 import csv
 import json
 import logging
+import math
 import os
 import smtplib
 import sys
 import time
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-
 import numpy as np
 import pandas as pd
 import requests
-from newsapi import NewsApiClient
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+BULL, BEAR = ('BULLISH', 'BEARISH')
+MIN_RR = 3.0
+MIN_SCORE = 70
+WATCH_SCORE = 50
+SIGNAL_VALID_HOURS = 4
+STALE_MINUTES = 45
+SWING_LEFT = 2
+SWING_RIGHT = 2
+RANGE_LOOKBACK = 20
+SWEEP_MIN_ATR = 0.1
+FAIL_WINDOW = 3
+RUN_HOLD = 2
+DISP_ATR = 1.5
+FVG_MIN_ATR = 0.1
+STOP_BUFFER_ATR = 0.25
+MIN_STOP_ATR = 0.5
+MAX_STOP_ATR = 3.5
+REV_LOOKBACK = 24
+RUN_LOOKBACK = 36
+MAX_BREAK_AGE = 12
+ZONE_LOOKBACK = 150
+H4_ZONE_LOOKBACK = 60
+MAX_ZONE_DIST_ATR = 3.0
+LTF_WINDOW_M15 = 16
+LTF_WINDOW_M5 = 48
+ROOM_LOOKBACK = 300
+MIN_BARS = {'H4': 60, 'H1': 80, 'M15': 40, 'M5': 60}
 
-TD_API_KEY = os.getenv("TD_API_KEY")
-NEWSAPI_KEY = os.getenv("NEWSAPI_KEY")
-FROM_EMAIL = os.getenv("FOREX_FROM_EMAIL")
-APP_PASSWORD = os.getenv("FOREX_APP_PASSWORD")
-TO_EMAILS = [x.strip() for x in os.getenv("FOREX_TO_EMAILS", "").split(",") if x.strip()]
+def to_np_time(ts):
+    ts = pd.Timestamp(ts)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert('UTC').tz_localize(None)
+    return np.datetime64(ts.to_datetime64(), 'ns')
 
-ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE", "20"))
-RISK_PERCENT = float(os.getenv("RISK_PERCENT", "1"))
-MIN_RR = float(os.getenv("MIN_RR", "3"))
-CONTRACT_SIZE = float(os.getenv("CONTRACT_SIZE", "100000"))
-MIN_LOT = float(os.getenv("MIN_LOT", "0.01"))
-LOT_STEP = float(os.getenv("LOT_STEP", "0.01"))
-MAX_LOT = float(os.getenv("MAX_LOT", "100"))
-SIGNAL_EXPIRY_HOURS = float(os.getenv("SIGNAL_EXPIRY_HOURS", "4"))
-STALE_MINUTES = float(os.getenv("STALE_MINUTES", "45"))
-TD_SLEEP_SECONDS = float(os.getenv("TD_SLEEP_SECONDS", "8.5"))
-TD_MAX_RETRIES = int(os.getenv("TD_MAX_RETRIES", "3"))
-BACKTEST_YEARS = int(os.getenv("BACKTEST_YEARS", "2"))
-BACKTEST_COST_PIPS = float(os.getenv("BACKTEST_COST_PIPS", "1.0"))
-DATA_DIR = os.getenv("FOREX_DATA_DIR", "data")
-SIGNAL_LOG_FILE = os.getenv("FOREX_SIGNAL_LOG_FILE", "forex_signals_log.csv")
-TEST_MODE = os.getenv("TEST_MODE", "false").lower() in ("1", "true", "yes")
+def wilder_atr(h, l, c, period=14):
+    prev = np.concatenate([[c[0]], c[:-1]])
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    return pd.Series(tr).ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().to_numpy()
 
-PAIRS = [
-    ("EUR/USD", "EUR", "USD"),
-    ("GBP/USD", "GBP", "USD"),
-    ("USD/JPY", "USD", "JPY"),
-    ("USD/CHF", "USD", "CHF"),
-    ("AUD/USD", "AUD", "USD"),
-    ("USD/CAD", "USD", "CAD"),
-]
+def ema(x, span):
+    return pd.Series(x).ewm(span=span, adjust=False).mean().to_numpy()
 
-INTERVALS = {"M5": "5min", "M15": "15min", "H1": "1h", "H4": "4h"}
-INTERVAL_MINUTES = {"5min": 5, "15min": 15, "1h": 60, "4h": 240}
-NEWS_KEYWORDS = {
-    "EUR": ["euro", "European Central Bank"],
-    "USD": ["US dollar", "Federal Reserve"],
-    "GBP": ["British pound", "Bank of England"],
-    "JPY": ["Japanese yen", "Bank of Japan"],
-    "CHF": ["Swiss franc", "Swiss National Bank"],
-    "AUD": ["Australian dollar", "Reserve Bank of Australia"],
-    "CAD": ["Canadian dollar", "Bank of Canada"],
-}
+def _first(mask):
+    if mask.size == 0:
+        return -1
+    k = int(np.argmax(mask))
+    return k if mask[k] else -1
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
-session = requests.Session()
-vader = SentimentIntensityAnalyzer()
-news_client = NewsApiClient(api_key=NEWSAPI_KEY) if NEWSAPI_KEY else None
-news_cache = {}
+def structure_events(h, l, c, left=SWING_LEFT, right=SWING_RIGHT):
+    n = len(c)
+    events = []
+    trend = 0
+    sh = None
+    sl = None
+    for j in range(n):
+        p = j - right
+        if p >= left:
+            if h[p] > h[p - left:p].max() and h[p] >= h[p + 1:j + 1].max():
+                sh = [p, float(h[p]), False]
+            if l[p] < l[p - left:p].min() and l[p] <= l[p + 1:j + 1].min():
+                sl = [p, float(l[p]), False]
+        if sh is not None and (not sh[2]) and (c[j] > sh[1]):
+            events.append({'i': j, 'kind': 'CHOCH' if trend == -1 else 'BOS', 'dir': BULL, 'level': sh[1], 'swing_i': sh[0]})
+            trend = 1
+            sh[2] = True
+        elif sl is not None and (not sl[2]) and (c[j] < sl[1]):
+            events.append({'i': j, 'kind': 'CHOCH' if trend == 1 else 'BOS', 'dir': BEAR, 'level': sl[1], 'swing_i': sl[0]})
+            trend = -1
+            sl[2] = True
+    return events
 
+def trend_array(n, events):
+    t = np.zeros(n, dtype=np.int8)
+    cur, k = (0, 0)
+    for j in range(n):
+        while k < len(events) and events[k]['i'] == j:
+            cur = 1 if events[k]['dir'] == BULL else -1
+            k += 1
+        t[j] = cur
+    return t
 
-def validate_config(require_email=True):
-    if not TD_API_KEY:
-        raise ValueError("Missing TD_API_KEY.")
-    if require_email:
-        missing = [k for k, v in {
-            "FOREX_FROM_EMAIL": FROM_EMAIL,
-            "FOREX_APP_PASSWORD": APP_PASSWORD,
-            "FOREX_TO_EMAILS": TO_EMAILS
-        }.items() if not v]
-        if missing:
-            raise ValueError("Missing configuration: " + ", ".join(missing))
-    if ACCOUNT_BALANCE <= 0 or not 0 < RISK_PERCENT <= 1:
-        raise ValueError("ACCOUNT_BALANCE must be positive and RISK_PERCENT must be between 0 and 1.")
-    if MIN_RR < 3:
-        raise ValueError("MIN_RR cannot be below 3.")
-    if CONTRACT_SIZE <= 0 or MIN_LOT <= 0 or LOT_STEP <= 0:
-        raise ValueError("Contract size, minimum lot and lot step must be positive.")
+def swing_lists(h, l, left=SWING_LEFT, right=SWING_RIGHT):
+    hi, lo = ([], [])
+    for p in range(left, len(h) - right):
+        if h[p] > h[p - left:p].max() and h[p] >= h[p + 1:p + right + 1].max():
+            hi.append((p + right, float(h[p])))
+        if l[p] < l[p - left:p].min() and l[p] <= l[p + 1:p + right + 1].min():
+            lo.append((p + right, float(l[p])))
+    hi_a = np.array(hi, dtype=float).reshape(-1, 2)
+    lo_a = np.array(lo, dtype=float).reshape(-1, 2)
+    return (hi_a, lo_a)
 
+def liquidity_events(o, h, l, c, atr):
+    n = len(c)
+    R = RANGE_LOOKBACK
+    ph = pd.Series(h).shift(1).rolling(R).max().to_numpy()
+    pl = pd.Series(l).shift(1).rolling(R).min().to_numpy()
+    ev = []
+    for i in range(R + 1, n):
+        a = atr[i]
+        if not a > 0 or np.isnan(ph[i]):
+            continue
+        bull_sw = l[i] < pl[i] - SWEEP_MIN_ATR * a and c[i] > pl[i]
+        bear_sw = h[i] > ph[i] + SWEEP_MIN_ATR * a and c[i] < ph[i]
+        if bull_sw and bear_sw:
+            continue
+        if bull_sw:
+            ev.append({'type': 'SWEEP', 'dir': BULL, 'i0': i, 'conf_i': i, 'level': float(pl[i]), 'extreme': float(l[i]), 'pen': float((pl[i] - l[i]) / a)})
+            continue
+        if bear_sw:
+            ev.append({'type': 'SWEEP', 'dir': BEAR, 'i0': i, 'conf_i': i, 'level': float(ph[i]), 'extreme': float(h[i]), 'pen': float((h[i] - ph[i]) / a)})
+            continue
+        if c[i] > ph[i] and c[i - 1] <= ph[i]:
+            lvl = float(ph[i])
+            for k in range(1, FAIL_WINDOW + 1):
+                if i + k >= n:
+                    break
+                if c[i + k] < lvl:
+                    ext = float(h[i:i + k + 1].max())
+                    ev.append({'type': 'FAILED_BREAKOUT', 'dir': BEAR, 'i0': i, 'conf_i': i + k, 'level': lvl, 'extreme': ext, 'pen': float((ext - lvl) / a)})
+                    break
+            if i + RUN_HOLD < n and (c[i + 1:i + RUN_HOLD + 1] >= lvl).all():
+                ev.append({'type': 'RUN', 'dir': BULL, 'i0': i, 'conf_i': i + RUN_HOLD, 'level': lvl, 'extreme': lvl, 'pen': float((c[i] - lvl) / a)})
+        elif c[i] < pl[i] and c[i - 1] >= pl[i]:
+            lvl = float(pl[i])
+            for k in range(1, FAIL_WINDOW + 1):
+                if i + k >= n:
+                    break
+                if c[i + k] > lvl:
+                    ext = float(l[i:i + k + 1].min())
+                    ev.append({'type': 'FAILED_BREAKOUT', 'dir': BULL, 'i0': i, 'conf_i': i + k, 'level': lvl, 'extreme': ext, 'pen': float((lvl - ext) / a)})
+                    break
+            if i + RUN_HOLD < n and (c[i + 1:i + RUN_HOLD + 1] <= lvl).all():
+                ev.append({'type': 'RUN', 'dir': BEAR, 'i0': i, 'conf_i': i + RUN_HOLD, 'level': lvl, 'extreme': lvl, 'pen': float((lvl - c[i]) / a)})
+    ev.sort(key=lambda e: e['conf_i'])
+    return ev
+
+def _mk_zone(kind, lo, hi, base_i, created, c, l, h):
+    off = created + 1
+    if kind == 'DEMAND':
+        mit = _first(c[off:] < lo)
+        tch = _first(l[off:] <= hi)
+    else:
+        mit = _first(c[off:] > hi)
+        tch = _first(h[off:] >= lo)
+    return {'kind': kind, 'lo': float(lo), 'hi': float(hi), 'base_i': base_i, 'created_i': created, 'mit_i': None if mit < 0 else mit + off, 'touch_i': None if tch < 0 else tch + off}
+
+def find_zones(o, h, l, c, atr):
+    n = len(c)
+    zones = []
+    for b in range(15, n - 1):
+        a = atr[b]
+        if not a > 0:
+            continue
+        if c[b] < o[b]:
+            for k in (1, 2, 3):
+                j = b + k
+                if j >= n:
+                    break
+                if c[j] - c[b] >= DISP_ATR * a:
+                    zones.append(_mk_zone('DEMAND', l[b], o[b], b, j, c, l, h))
+                    break
+        elif c[b] > o[b]:
+            for k in (1, 2, 3):
+                j = b + k
+                if j >= n:
+                    break
+                if c[b] - c[j] >= DISP_ATR * a:
+                    zones.append(_mk_zone('SUPPLY', o[b], h[b], b, j, c, l, h))
+                    break
+    zones.sort(key=lambda z: z['created_i'])
+    return zones
+
+def find_fvgs(h, l, atr):
+    n = len(h)
+    out = []
+    for i in range(2, n):
+        a = atr[i]
+        if not a > 0:
+            continue
+        if l[i] > h[i - 2]:
+            lo, hi = (float(h[i - 2]), float(l[i]))
+            if hi - lo >= FVG_MIN_ATR * a:
+                fl = _first(l[i + 1:] <= lo)
+                tc = _first(l[i + 1:] <= hi)
+                out.append({'kind': BULL, 'lo': lo, 'hi': hi, 'created_i': i, 'mit_i': None if fl < 0 else fl + i + 1, 'touch_i': None if tc < 0 else tc + i + 1})
+        elif h[i] < l[i - 2]:
+            lo, hi = (float(h[i]), float(l[i - 2]))
+            if hi - lo >= FVG_MIN_ATR * a:
+                fl = _first(h[i + 1:] >= hi)
+                tc = _first(h[i + 1:] >= lo)
+                out.append({'kind': BEAR, 'lo': lo, 'hi': hi, 'created_i': i, 'mit_i': None if fl < 0 else fl + i + 1, 'touch_i': None if tc < 0 else tc + i + 1})
+    return out
+
+class TF:
+
+    def __init__(self, df, name, minutes, full=False):
+        d = df.reset_index(drop=True)
+        self.name, self.minutes = (name, minutes)
+        idx = pd.DatetimeIndex(d['date'])
+        if idx.tz is not None:
+            idx = idx.tz_convert('UTC').tz_localize(None)
+        self.t_open = idx.values.astype('datetime64[ns]')
+        self.t_close = self.t_open + np.timedelta64(minutes, 'm')
+        self.o = d['open'].to_numpy(float)
+        self.h = d['high'].to_numpy(float)
+        self.l = d['low'].to_numpy(float)
+        self.c = d['close'].to_numpy(float)
+        self.n = len(d)
+        self.atr = wilder_atr(self.h, self.l, self.c)
+        self.ema20 = ema(self.c, 20)
+        self.ema50 = ema(self.c, 50)
+        self.events = structure_events(self.h, self.l, self.c)
+        self.ev_keys = [e['i'] for e in self.events]
+        self.trend = trend_array(self.n, self.events)
+        self.zones, self.fvgs, self.liq = ([], [], [])
+        self.zone_keys, self.fvg_keys, self.liq_keys = ([], [], [])
+        self.piv_hi = np.zeros((0, 2))
+        self.piv_lo = np.zeros((0, 2))
+        if full:
+            self.zones = find_zones(self.o, self.h, self.l, self.c, self.atr)
+            self.zone_keys = [z['created_i'] for z in self.zones]
+            self.fvgs = find_fvgs(self.h, self.l, self.atr)
+            self.fvg_keys = [f['created_i'] for f in self.fvgs]
+            self.liq = liquidity_events(self.o, self.h, self.l, self.c, self.atr)
+            self.liq_keys = [e['conf_i'] for e in self.liq]
+            self.piv_hi, self.piv_lo = swing_lists(self.h, self.l)
+
+    def idx_at(self, t):
+        return int(np.searchsorted(self.t_close, t, side='right')) - 1
+
+    def events_between(self, lo, hi):
+        return self.events[bisect_left(self.ev_keys, lo):bisect_right(self.ev_keys, hi)]
+
+    def liq_between(self, lo, hi):
+        return self.liq[bisect_left(self.liq_keys, lo):bisect_right(self.liq_keys, hi)]
+
+    def active_zones(self, i, lookback):
+        a, b = (bisect_left(self.zone_keys, i - lookback), bisect_right(self.zone_keys, i))
+        return [z for z in self.zones[a:b] if z['mit_i'] is None or z['mit_i'] > i]
+
+    def active_fvgs(self, i, lookback):
+        a, b = (bisect_left(self.fvg_keys, i - lookback), bisect_right(self.fvg_keys, i))
+        return [f for f in self.fvgs[a:b] if f['mit_i'] is None or f['mit_i'] > i]
+
+class Ctx:
+
+    def __init__(self, frames):
+        self.h4 = TF(frames['H4'], 'H4', 240, full=True)
+        self.h1 = TF(frames['H1'], 'H1', 60, full=True)
+        self.m15 = TF(frames['M15'], 'M15', 15)
+        self.m5 = TF(frames['M5'], 'M5', 5)
+
+def _overlap(lo1, hi1, lo2, hi2):
+    return lo1 <= hi2 and lo2 <= hi1
+
+def h4_confluence(h4, i4, d, lo, hi, a1):
+    for z in h4.active_zones(i4, H4_ZONE_LOOKBACK):
+        if (z['kind'] == 'DEMAND') == (d == BULL) and _overlap(lo - 0.25 * a1, hi + 0.25 * a1, z['lo'], z['hi']):
+            return 'H4 ' + z['kind'].lower() + ' zone'
+    for f in h4.active_fvgs(i4, H4_ZONE_LOOKBACK):
+        if f['kind'] == d and _overlap(lo - 0.25 * a1, hi + 0.25 * a1, f['lo'], f['hi']):
+            return 'H4 FVG'
+    return None
+
+def pick_zone(ctx, i1, i4, d, a1, price, anchor_i, extreme):
+    h1, h4 = (ctx.h1, ctx.h4)
+    bull = d == BULL
+    cands = []
+    for z in h1.active_zones(i1, ZONE_LOOKBACK):
+        if (z['kind'] == 'DEMAND') != bull:
+            continue
+        if extreme is None and z['created_i'] < anchor_i - 5:
+            continue
+        cands.append(('OB', z))
+    for f in h1.active_fvgs(i1, ZONE_LOOKBACK):
+        if f['kind'] != d or f['created_i'] < anchor_i - 3:
+            continue
+        cands.append(('FVG', f))
+    best = None
+    for src, z in cands:
+        lo, hi = (z['lo'], z['hi'])
+        if bull:
+            if lo > price + 0.3 * a1:
+                continue
+            if extreme is not None and hi < extreme - 0.25 * a1:
+                continue
+            dist = max(0.0, price - hi)
+        else:
+            if hi < price - 0.3 * a1:
+                continue
+            if extreme is not None and lo > extreme + 0.25 * a1:
+                continue
+            dist = max(0.0, lo - price)
+        if dist > MAX_ZONE_DIST_ATR * a1:
+            continue
+        fresh = z['touch_i'] is None or z['touch_i'] > i1
+        rank = dist - (0.5 * a1 if fresh else 0.0) - (0.25 * a1 if src == 'OB' else 0.0)
+        if best is None or rank < best[0]:
+            best = (rank, src, z, dist, fresh)
+    if best is None:
+        return None
+    _, src, z, dist, fresh = best
+    lo, hi = (z['lo'], z['hi'])
+    overlap = False
+    other = ctx.h1.active_fvgs(i1, ZONE_LOOKBACK) if src == 'OB' else ctx.h1.active_zones(i1, ZONE_LOOKBACK)
+    for o in other:
+        same_dir = o['kind'] == d if src == 'OB' else (o['kind'] == 'DEMAND') == bull
+        if same_dir and _overlap(lo, hi, o['lo'], o['hi']):
+            overlap = True
+            break
+    return {'src': src, 'kind': z['kind'], 'lo': lo, 'hi': hi, 'fresh': bool(fresh), 'dist': float(dist), 'overlap': overlap, 'h4': h4_confluence(h4, i4, d, lo, hi, a1)}
+
+def score_h4(h4, i4, d, zone):
+    sign = 1 if d == BULL else -1
+    s, notes = (0, [])
+    tr = int(h4.trend[i4])
+    if tr == sign:
+        s += 8
+        notes.append(f'H4 structure {d.lower()}')
+    elif tr == 0:
+        s += 2
+    if (h4.ema20[i4] - h4.ema50[i4]) * sign > 0:
+        s += 4
+        notes.append('H4 EMA20/50 aligned')
+    if (h4.c[i4] - h4.ema50[i4]) * sign > 0:
+        s += 3
+    if zone and zone.get('h4'):
+        s += 5
+        notes.append(f"H1 zone sits in {zone['h4']}")
+    return (min(20, s), notes)
+
+def score_liquidity(ev, i1):
+    base = {'SWEEP': 12, 'FAILED_BREAKOUT': 14, 'RUN': 12}[ev['type']]
+    s = base + (4 if ev['pen'] >= 0.3 else 2 if ev['pen'] >= 0.15 else 0)
+    age = i1 - ev['conf_i']
+    s += 2 if age <= 6 else 1 if age <= 12 else 0
+    return min(20, s)
+
+def score_structure(h1, brk, i1):
+    if brk is None:
+        return 0
+    s = 14 if brk['kind'] == 'CHOCH' else 12
+    age = i1 - brk['i']
+    s += 3 if age <= 6 else 1 if age <= 12 else 0
+    a = h1.atr[brk['i']]
+    if a > 0 and abs(h1.c[brk['i']] - h1.o[brk['i']]) >= 0.6 * a:
+        s += 3
+    return min(20, s)
+
+def score_zone(zone):
+    if zone is None:
+        return 0
+    s = 8 if zone['src'] == 'OB' else 6
+    if zone['fresh']:
+        s += 3
+    if zone['overlap']:
+        s += 4
+    return min(15, s)
+
+def dealing_range_position(tf, i, lookback=40):
+    lo = max(0, i - lookback + 1)
+    high = float(np.max(tf.h[lo:i + 1]))
+    low = float(np.min(tf.l[lo:i + 1]))
+    mid = (high + low) / 2.0
+    price = float(tf.c[i])
+    if high <= low:
+        return None
+    return {'high': high, 'low': low, 'mid': mid, 'position': 'DISCOUNT' if price < mid else 'PREMIUM', 'equilibrium': mid}
+
+def structure_confluences(tf, i, d, lookback=80):
+    bull = d == BULL
+    lo = max(0, i - lookback)
+    recent = tf.events_between(lo, i)
+    tags = []
+    same = [e for e in recent if e['dir'] == d]
+    opposite = [e for e in recent if e['dir'] != d]
+    if same and same[-1]['kind'] == 'BOS':
+        tags.append('BOS continuation structure')
+    if same and same[-1]['kind'] == 'CHOCH':
+        tags.append('CHOCH reversal structure')
+    highs = tf.piv_hi[(tf.piv_hi[:, 0] <= i) & (tf.piv_hi[:, 0] >= lo)] if tf.piv_hi.size else np.zeros((0, 2))
+    lows = tf.piv_lo[(tf.piv_lo[:, 0] <= i) & (tf.piv_lo[:, 0] >= lo)] if tf.piv_lo.size else np.zeros((0, 2))
+    if len(highs) >= 2 and len(lows) >= 2:
+        h1, h2 = highs[-2:, 1]
+        l1, l2 = lows[-2:, 1]
+        tol = max(float(tf.atr[i]) * 0.25, 1e-9)
+        if abs(h1 - h2) <= tol:
+            tags.append('equal highs / buy-side liquidity')
+        if abs(l1 - l2) <= tol:
+            tags.append('equal lows / sell-side liquidity')
+        if bull and h1 > h2 and abs(l1 - l2) <= tol:
+            tags.append('possible bullish QML structure; needs neckline validation')
+        if not bull and l1 < l2 and abs(h1 - h2) <= tol:
+            tags.append('possible bearish QML structure; needs neckline validation')
+    if same:
+        last_break = same[-1]
+        level = float(last_break['level'])
+        tol = max(float(tf.atr[i]) * 0.2, 1e-9)
+        after = range(last_break['i'] + 1, i + 1)
+        if bull and last_break['kind'] == 'BOS' and any(tf.l[j] <= level + tol and tf.c[j] > level for j in after):
+            tags.append('RBS: broken resistance retested as support')
+        if not bull and last_break['kind'] == 'BOS' and any(tf.h[j] >= level - tol and tf.c[j] < level for j in after):
+            tags.append('SBR: broken support retested as resistance')
+    for zone in tf.zones:
+        if zone['created_i'] > i or zone['mit_i'] is None or zone['mit_i'] > i or i - zone['mit_i'] > lookback:
+            continue
+        if zone['kind'] == 'DEMAND' and not bull and tf.c[i] < zone['lo'] and tf.h[i] >= zone['lo'] and tf.c[i] < zone['lo']:
+            tags.append('possible bearish demand breaker now acting as resistance')
+            break
+        if zone['kind'] == 'SUPPLY' and bull and tf.c[i] > zone['hi'] and tf.l[i] <= zone['hi'] and tf.c[i] > zone['hi']:
+            tags.append('possible bullish supply breaker now acting as support')
+            break
+    if opposite and same:
+        last_op = opposite[-1]
+        last_same = same[-1]
+        if last_same['i'] > last_op['i']:
+            tags.append('structure reversal after opposing break')
+    return tags
+
+def session_liquidity_context(tf, i, d):
+    if i < 0:
+        return []
+    ts = pd.Timestamp(tf.t_open[i]).tz_localize('UTC')
+    day = ts.normalize()
+    asian = (tf.t_open >= np.datetime64(day.to_datetime64())) & (tf.t_open < np.datetime64((day + pd.Timedelta(hours=7)).to_datetime64()))
+    current = (tf.t_open >= np.datetime64(day.to_datetime64())) & (np.arange(tf.n) <= i)
+    ix = np.where(asian & current)[0]
+    if ix.size == 0 or ts.hour < 7:
+        return []
+    ah = float(tf.h[ix].max())
+    al = float(tf.l[ix].min())
+    price = float(tf.c[i])
+    if d == BULL and tf.l[i] < al and price > al:
+        return ['possible Asian-range sell-side sweep']
+    if d == BEAR and tf.h[i] > ah and price < ah:
+        return ['possible Asian-range buy-side sweep']
+    if d == BULL and price > ah:
+        return ['above Asian range; possible session continuation']
+    if d == BEAR and price < al:
+        return ['below Asian range; possible session continuation']
+    return []
+
+def _build_candidate(ctx, i1, i4, d, a1, strategy, ev, brk, zone):
+    h1, h4 = (ctx.h1, ctx.h4)
+    bull = d == BULL
+    missing, notes = ([], [])
+    s_h4, n_h4 = score_h4(h4, i4, d, zone)
+    s_liq = score_liquidity(ev, i1)
+    s_str = score_structure(h1, brk, i1)
+    s_zone = score_zone(zone)
+    notes += n_h4
+    dr = dealing_range_position(h1, i1)
+    context_tags = structure_confluences(h1, i1, d) + session_liquidity_context(h1, i1, d)
+    if dr:
+        aligned_range = dr['position'] == ('DISCOUNT' if bull else 'PREMIUM')
+        if aligned_range:
+            s_h4 = min(20, s_h4 + 2)
+            notes.append(f"H1 dealing range in {dr['position'].lower()} (premium/discount alignment)")
+        else:
+            notes.append(f"H1 dealing range in {dr['position'].lower()} (not ideal for this direction)")
+    for tag in context_tags:
+        notes.append(tag)
+    lbl = {'SWEEP': 'liquidity sweep', 'FAILED_BREAKOUT': 'failed breakout', 'RUN': 'liquidity run'}[ev['type']]
+    notes.append(f"H1 {d.lower()} {lbl} at {ev['level']:.5f} ({i1 - ev['conf_i']} candles ago)")
+    if brk is None:
+        missing.append('H1 CHOCH' if strategy == 'REVERSAL' else 'H1 BOS')
+    else:
+        notes.append(f"H1 {brk['kind']} {brk['dir'].lower()} through {brk['level']:.5f} ({i1 - brk['i']} candles ago)")
+    stop0 = None
+    if zone is None:
+        missing.append('supply/demand zone or FVG to trade from')
+    else:
+        zt = f"{zone['src']} {zone['kind'].lower()}" if zone['src'] == 'OB' else 'FVG'
+        notes.append(f"{zt} {zone['lo']:.5f}-{zone['hi']:.5f}" + (' (fresh)' if zone['fresh'] else ' (retested)') + (' + FVG/OB overlap' if zone['overlap'] else ''))
+        buf = STOP_BUFFER_ATR * a1
+        if ev['type'] == 'RUN':
+            stop0 = zone['lo'] - buf if bull else zone['hi'] + buf
+        elif bull:
+            stop0 = min(zone['lo'], ev['extreme']) - buf
+        else:
+            stop0 = max(zone['hi'], ev['extreme']) + buf
+    return {'dir': d, 'strategy': strategy, 'ev': ev, 'brk': brk, 'zone': zone, 'a1': float(a1), 'stop0': None if stop0 is None else float(stop0), 'i1': i1, 'i4': i4, 'scores': {'h4': s_h4, 'liquidity': s_liq, 'structure': s_str, 'zone': s_zone}, 'notes': notes, 'missing': missing, 'anchor': str(h1.t_open[ev['conf_i']])}
+
+def h1_candidates(ctx, i1, i4):
+    h1, h4 = (ctx.h1, ctx.h4)
+    if i1 < MIN_BARS['H1'] or i4 < MIN_BARS['H4']:
+        return []
+    a1 = h1.atr[i1]
+    if not a1 > 0:
+        return []
+    price = float(h1.c[i1])
+    out = []
+    for d in (BULL, BEAR):
+        bull = d == BULL
+        sign = 1 if bull else -1
+        evs = [e for e in h1.liq_between(i1 - max(REV_LOOKBACK, RUN_LOOKBACK) + 1, i1) if e['dir'] == d]
+        for ev in evs[::-1][:4]:
+            c0 = ev['conf_i']
+            age = i1 - c0
+            if ev['type'] == 'RUN':
+                if age > RUN_LOOKBACK or int(h4.trend[i4]) != sign:
+                    continue
+                since = h1.c[ev['i0'] + 1:i1 + 1]
+                if since.size and (bull and since.min() < ev['level'] - 0.1 * a1 or (not bull and since.max() > ev['level'] + 0.1 * a1)):
+                    continue
+                bos = [e for e in h1.events_between(ev['i0'] - 3, min(i1, c0 + 2)) if e['dir'] == d and e['kind'] == 'BOS']
+                brk = bos[0] if bos else None
+                strategy = 'CONTINUATION'
+                zone = pick_zone(ctx, i1, i4, d, a1, price, anchor_i=ev['i0'], extreme=None)
+            else:
+                if age > REV_LOOKBACK:
+                    continue
+                seg = h1.l[c0 + 1:i1 + 1] if bull else h1.h[c0 + 1:i1 + 1]
+                if seg.size and (bull and seg.min() < ev['extreme'] or (not bull and seg.max() > ev['extreme'])):
+                    continue
+                after = [e for e in h1.events_between(max(c0 + 1, i1 - MAX_BREAK_AGE), i1) if e['dir'] == d]
+                chochs = [e for e in after if e['kind'] == 'CHOCH']
+                brk = chochs[-1] if chochs else after[-1] if after else None
+                if brk is not None and brk['kind'] == 'BOS' and (int(h4.trend[i4]) == sign):
+                    strategy = 'CONTINUATION'
+                else:
+                    strategy = 'REVERSAL'
+                zone = pick_zone(ctx, i1, i4, d, a1, price, anchor_i=c0, extreme=ev['extreme'])
+            out.append(_build_candidate(ctx, i1, i4, d, a1, strategy, ev, brk, zone))
+    return out
+
+def _engulf(tf, i, bull):
+    if i < 1 or i >= tf.n:
+        return False
+    po, pc, co, cc = (tf.o[i - 1], tf.c[i - 1], tf.o[i], tf.c[i])
+    if bull:
+        return bool(pc < po and cc > co and (co <= pc) and (cc >= po))
+    return bool(pc > po and cc < co and (co >= pc) and (cc <= po))
+
+def _ltf_break(tf, i, window, d, zone, a1):
+    bull = d == BULL
+    lo = max(0, i - window + 1)
+    if bull:
+        k = lo + int(np.argmin(tf.l[lo:i + 1]))
+        tap = float(tf.l[k])
+        tapped = tap <= zone['hi'] + 0.25 * a1
+    else:
+        k = lo + int(np.argmax(tf.h[lo:i + 1]))
+        tap = float(tf.h[k])
+        tapped = tap >= zone['lo'] - 0.25 * a1
+    if not tapped:
+        return None
+    evs = [e for e in tf.events_between(k + 1, i) if e['dir'] == d]
+    engulf = any((_engulf(tf, j, bull) for j in range(max(k + 1, i - 2), i + 1)))
+    return {'k': k, 'tap': tap, 'ev': evs[-1] if evs else None, 'engulf': engulf}
+
+def _finish(c):
+    sc = c['scores']
+    total = int(sum(sc.values()))
+    c['score'] = total
+    if c.get('invalid'):
+        c['status'] = 'NONE'
+    elif not c['missing'] and total >= MIN_SCORE:
+        c['status'] = 'SIGNAL'
+    elif total >= WATCH_SCORE:
+        c['status'] = 'WATCHLIST'
+    else:
+        c['status'] = 'NONE'
+    c['side'] = 'BUY' if c['dir'] == BULL else 'SELL'
+    return c
+
+def ltf_stage(ctx, cand, i15, i5):
+    m15, m5, h1 = (ctx.m15, ctx.m5, ctx.h1)
+    c = dict(cand)
+    c['missing'] = list(cand['missing'])
+    c['notes'] = list(cand['notes'])
+    c['scores'] = dict(cand['scores'], ltf=0, room=0)
+    c.update(entry=None, stop=None, tp=None, rr=None, entry_mode=None, room_r=None, invalid=None)
+    z, d = (cand['zone'], cand['dir'])
+    bull = d == BULL
+    a1 = cand['a1']
+    if i15 < MIN_BARS['M15'] or i5 < MIN_BARS['M5']:
+        c['missing'].append('not enough M15/M5 data')
+        return _finish(c)
+    if z is None:
+        return _finish(c)
+    p5 = float(m5.c[i5])
+    r15 = _ltf_break(m15, i15, LTF_WINDOW_M15, d, z, a1)
+    r5 = _ltf_break(m5, i5, LTF_WINDOW_M5, d, z, a1)
+    if r15 is None and r5 is None:
+        c['missing'].append('price has not tapped the zone in the last 4h')
+        return _finish(c)
+    ltf, src_tf, src = (0, None, None)
+    if r15 and r15['ev']:
+        ltf += 8 if r15['ev']['kind'] == 'CHOCH' else 6
+        c['notes'].append(f"M15 {r15['ev']['kind']} after zone tap")
+        src_tf, src = (m15, r15)
+    if r5 and r5['ev']:
+        ltf += 4 if r5['ev']['kind'] == 'CHOCH' else 3
+        c['notes'].append(f"M5 {r5['ev']['kind']} after zone tap")
+        if src is None:
+            src_tf, src = (m5, r5)
+    confirmed = src is not None
+    if r15 and r15['engulf'] or (r5 and r5['engulf']):
+        if confirmed:
+            ltf += 3
+        c['notes'].append('engulfing candle on M15/M5')
+    c['scores']['ltf'] = min(15, ltf)
+    if not confirmed:
+        c['missing'].append('M15/M5 structure shift (CHOCH/BOS) after the zone tap')
+        return _finish(c)
+    k, tap = (src['k'], src['tap'])
+    i_src = i15 if src_tf is m15 else i5
+    if bull:
+        leg_hi = float(src_tf.h[k:i_src + 1].max())
+        limit = leg_hi - 0.5 * (leg_hi - tap)
+        mode, entry = ('MARKET', p5) if p5 <= limit else ('LIMIT', limit)
+        stop = min(cand['stop0'], tap - 0.1 * a1)
+        risk = entry - stop
+    else:
+        leg_lo = float(src_tf.l[k:i_src + 1].min())
+        limit = leg_lo + 0.5 * (tap - leg_lo)
+        mode, entry = ('MARKET', p5) if p5 >= limit else ('LIMIT', limit)
+        stop = max(cand['stop0'], tap + 0.1 * a1)
+        risk = stop - entry
+    if risk <= 0:
+        c['invalid'] = 'entry is beyond the stop'
+        return _finish(c)
+    if risk < MIN_STOP_ATR * a1:
+        stop = entry - MIN_STOP_ATR * a1 if bull else entry + MIN_STOP_ATR * a1
+        risk = MIN_STOP_ATR * a1
+    if risk > MAX_STOP_ATR * a1:
+        c['missing'].append(f'stop too wide ({risk / a1:.1f} H1 ATR)')
+    tp = entry + MIN_RR * risk if bull else entry - MIN_RR * risk
+    if bull and p5 >= tp or (not bull and p5 <= tp):
+        c['invalid'] = 'target already reached'
+    if bull and p5 <= stop or (not bull and p5 >= stop):
+        c['invalid'] = 'price already beyond the stop'
+    i1 = cand['i1']
+    piv = h1.piv_hi if bull else h1.piv_lo
+    room_r = None
+    if piv.shape[0]:
+        conf, px = (piv[:, 0], piv[:, 1])
+        m = (conf <= i1) & (conf >= i1 - ROOM_LOOKBACK) & (px > entry if bull else px < entry)
+        if m.any():
+            tgt = float(px[m].min() if bull else px[m].max())
+            room_r = abs(tgt - entry) / risk
+    c['scores']['room'] = 10 if room_r is None or room_r >= MIN_RR else 5 if room_r >= 2.0 else 0
+    c['room_r'] = room_r
+    c.update(entry=float(entry), stop=float(stop), tp=float(tp), rr=MIN_RR, entry_mode=mode)
+    return _finish(c)
+_RANK = {'SIGNAL': 2, 'WATCHLIST': 1, 'NONE': 0}
+
+def best_of(results):
+    if not results:
+        return None
+    return max(results, key=lambda r: (_RANK[r['status']], r['score']))
+
+def evaluate(ctx, now, h1_cache=None):
+    t = now if isinstance(now, np.datetime64) else to_np_time(now)
+    i4, i1 = (ctx.h4.idx_at(t), ctx.h1.idx_at(t))
+    i15, i5 = (ctx.m15.idx_at(t), ctx.m5.idx_at(t))
+    key = (i1, i4)
+    if h1_cache is not None and h1_cache.get('key') == key:
+        cands = h1_cache['cands']
+    else:
+        cands = h1_candidates(ctx, i1, i4)
+        if h1_cache is not None:
+            h1_cache['key'], h1_cache['cands'] = (key, cands)
+    age_min = None
+    stale = True
+    if i5 >= 0:
+        age_min = float((t - ctx.m5.t_close[i5]) / np.timedelta64(1, 'm'))
+        stale = age_min > STALE_MINUTES
+    results = [ltf_stage(ctx, c, i15, i5) for c in cands] if cands and (not stale) else []
+    best = best_of(results)
+    trend = int(ctx.h4.trend[i4]) if i4 >= 0 else 0
+    return {'best': best, 'all': results, 'stale': stale, 'age_min': age_min, 'h4_trend': {1: BULL, -1: BEAR, 0: 'UNCLEAR'}[trend], 'idx': {'H4': i4, 'H1': i1, 'M15': i15, 'M5': i5}, 'price': float(ctx.m5.c[i5]) if i5 >= 0 else None, 'n_candidates': len(cands)}
+TD_API_KEY = os.environ.get('TD_API_KEY')
+NEWSAPI_KEY = os.environ.get('NEWSAPI_KEY')
+FROM_EMAIL = os.environ.get('FOREX_FROM_EMAIL')
+APP_PASSWORD = os.environ.get('FOREX_APP_PASSWORD')
+TO_EMAILS = [x.strip() for x in os.environ.get('FOREX_TO_EMAILS', '').split(',') if x.strip()]
+ACCOUNT_BALANCE = float(os.environ.get('ACCOUNT_BALANCE', '20.0'))
+RISK_PER_TRADE_PCT = float(os.environ.get('RISK_PER_TRADE_PCT', '0.01'))
+CONTRACT_SIZE = int(os.environ.get('CONTRACT_SIZE', '100000'))
+MIN_LOT = 0.01
+LOT_STEP = 0.01
+PAIRS = [('EUR/USD', 'EUR', 'USD'), ('GBP/USD', 'GBP', 'USD'), ('USD/JPY', 'USD', 'JPY'), ('USD/CHF', 'USD', 'CHF'), ('AUD/USD', 'AUD', 'USD'), ('USD/CAD', 'USD', 'CAD')]
+SIGNAL_LOG_FILE = os.environ.get('FOREX_SIGNAL_LOG_FILE', 'forex_signals_log.csv')
+STATE_FILE = os.environ.get('FOREX_STATE_FILE', 'forex_signal_state.json')
+STATE_KEEP_HOURS = 24
+TD_SLEEP_SECONDS = float(os.environ.get('TD_SLEEP_SECONDS', '8.0'))
+TD_MAX_RETRIES = int(os.environ.get('TD_MAX_RETRIES', '2'))
+TD_RATE_LIMIT_WAIT = float(os.environ.get('TD_RATE_LIMIT_WAIT', '30.0'))
+NEWS_SLEEP_SECONDS = float(os.environ.get('NEWS_SLEEP_SECONDS', '1.0'))
+NEWS_LOOKBACK_HOURS = int(os.environ.get('NEWS_LOOKBACK_HOURS', '72'))
+NEWS_MAX_KEYWORDS_PER_CCY = int(os.environ.get('NEWS_MAX_KEYWORDS', '2'))
+TEST_MODE = os.environ.get('TEST_MODE', 'False').lower() in ('1', 'true', 'yes')
+MIN_SCORE = int(os.environ.get('MIN_SCORE', MIN_SCORE))
+MIN_RR = float(os.environ.get('MIN_RR', MIN_RR))
+SIGNAL_VALID_HOURS = float(os.environ.get('SIGNAL_VALID_HOURS', SIGNAL_VALID_HOURS))
+STALE_MINUTES = float(os.environ.get('STALE_MINUTES', STALE_MINUTES))
+TIMEFRAMES = {'H4': ('4h', 300, 240), 'H1': ('1h', 500, 60), 'M15': ('15min', 400, 15), 'M5': ('5min', 600, 5)}
+INTERVAL_MINUTES = {'5min': 5, '15min': 15, '30min': 30, '1h': 60, '4h': 240, '1day': 1440}
+CURRENCY_NEWS_KEYWORDS = {'EUR': ['euro', 'European Central Bank'], 'USD': ['US dollar', 'Federal Reserve'], 'GBP': ['British pound', 'Bank of England'], 'JPY': ['Japanese yen', 'Bank of Japan'], 'CHF': ['Swiss franc', 'Swiss National Bank'], 'AUD': ['Australian dollar', 'Reserve Bank of Australia'], 'CAD': ['Canadian dollar', 'Bank of Canada']}
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
+_news_client = None
+_vader = None
+_currency_news_cache = {}
+
+def validate_config():
+    missing = [name for name, value in {'TD_API_KEY': TD_API_KEY, 'FOREX_FROM_EMAIL': FROM_EMAIL, 'FOREX_APP_PASSWORD': APP_PASSWORD, 'FOREX_TO_EMAILS': TO_EMAILS}.items() if not value]
+    if missing and (not TEST_MODE):
+        raise ValueError('Missing required GitHub Secrets/environment variables: ' + ', '.join(missing))
+    if TEST_MODE and (not TD_API_KEY):
+        raise ValueError('Missing required environment variable: TD_API_KEY')
+    if ACCOUNT_BALANCE <= 0 or not 0 < RISK_PER_TRADE_PCT < 1:
+        raise ValueError('ACCOUNT_BALANCE must be positive and RISK_PER_TRADE_PCT must be between 0 and 1.')
+    if CONTRACT_SIZE <= 0 or MIN_RR <= 0:
+        raise ValueError('CONTRACT_SIZE and MIN_RR must be positive.')
 
 def redact(value):
     text = str(value)
     for secret in (TD_API_KEY, NEWSAPI_KEY, APP_PASSWORD):
         if secret:
-            text = text.replace(secret, "***")
+            text = text.replace(secret, '***')
     return text
 
-
-def api_request(endpoint, params):
-    headers = {"Authorization": f"apikey {TD_API_KEY}"}
-    last_error = None
+def td_time_series(symbol, interval, outputsize, extra_params=None):
+    url = 'https://api.twelvedata.com/time_series'
+    params = {'symbol': symbol, 'interval': interval, 'outputsize': outputsize, 'format': 'JSON', 'timezone': 'UTC'}
+    if extra_params:
+        params.update(extra_params)
+    headers = {'Authorization': f'apikey {TD_API_KEY}'}
+    last_error = {'kind': 'other', 'error': 'no attempt made'}
     for attempt in range(TD_MAX_RETRIES + 1):
         try:
-            response = session.get(
-                f"https://api.twelvedata.com/{endpoint}",
-                params=params,
-                headers=headers,
-                timeout=35
-            )
-            payload = response.json()
+            response = requests.get(url, params=params, headers=headers, timeout=25)
         except Exception as exc:
-            last_error = redact(exc)
+            return (None, {'kind': 'network', 'error': redact(exc)})
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {'body': response.text[:300]}
+        code = payload.get('code') if isinstance(payload, dict) else None
+        if response.status_code == 429 or code == 429:
+            last_error = {'kind': 'rate_limit', 'http_status': response.status_code, 'response': redact(payload)}
             if attempt < TD_MAX_RETRIES:
-                time.sleep(5 * (attempt + 1))
+                wait = TD_RATE_LIMIT_WAIT * (attempt + 1)
+                logging.warning('Twelve Data rate limit for %s %s; waiting %.0fs', symbol, interval, wait)
+                time.sleep(wait)
                 continue
-            raise RuntimeError(f"Twelve Data request failed: {last_error}") from exc
-        if response.status_code == 429 or (isinstance(payload, dict) and payload.get("code") == 429):
-            if attempt < TD_MAX_RETRIES:
-                time.sleep(60)
+            return (None, last_error)
+        if isinstance(payload, dict) and isinstance(payload.get('values'), list):
+            return (payload['values'], None)
+        message = str(payload.get('message', '')).lower() if isinstance(payload, dict) else ''
+        kind = 'symbol' if 'symbol' in message or code == 404 else 'other'
+        return (None, {'kind': kind, 'http_status': response.status_code, 'response': redact(payload)})
+    return (None, last_error)
+
+def values_to_df(values):
+    rows, skipped = ([], 0)
+    for item in values or []:
+        try:
+            stamp = item.get('datetime')
+            if stamp is None:
+                skipped += 1
                 continue
-            raise RuntimeError("Twelve Data rate limit reached. Try again after the quota resets.")
-        if response.status_code >= 400 or (isinstance(payload, dict) and "values" not in payload and "data" not in payload):
-            message = payload.get("message", payload) if isinstance(payload, dict) else payload
-            raise RuntimeError("Twelve Data error: " + redact(message))
-        return payload
-    raise RuntimeError(f"Twelve Data request failed: {last_error}")
+            date = pd.to_datetime(stamp, utc=True, errors='coerce')
+            if pd.isna(date):
+                skipped += 1
+                continue
+            o, h, l, c = (float(item['open']), float(item['high']), float(item['low']), float(item['close']))
+            if not all((np.isfinite(v) for v in (o, h, l, c))):
+                skipped += 1
+                continue
+            rows.append({'date': date, 'open': o, 'high': h, 'low': l, 'close': c})
+        except (TypeError, ValueError, KeyError, AttributeError):
+            skipped += 1
+    if skipped:
+        logging.warning('Skipped %d unusable candle rows', skipped)
+    if not rows:
+        return pd.DataFrame(columns=['date', 'open', 'high', 'low', 'close'])
+    return pd.DataFrame(rows).sort_values('date').drop_duplicates('date', keep='last').reset_index(drop=True)
 
+def drop_incomplete_latest_candle(df, interval):
+    minutes = INTERVAL_MINUTES.get(interval)
+    if minutes is None:
+        logging.warning('Unknown interval %s: cannot check for an incomplete latest candle', interval)
+        return df
+    if len(df) < 3:
+        return df
+    latest = df.iloc[-1]['date']
+    if pd.isna(latest):
+        return df
+    if latest + pd.Timedelta(minutes=minutes) > pd.Timestamp.now(tz='UTC'):
+        return df.iloc[:-1].reset_index(drop=True)
+    return df
 
-def parse_values(values):
-    if not values:
-        return pd.DataFrame(columns=["date", "open", "high", "low", "close"])
-    frame = pd.DataFrame(values)
-    if "datetime" not in frame:
-        raise ValueError("Twelve Data response did not contain candle timestamps.")
-    frame["date"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
-    for col in ("open", "high", "low", "close"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    frame = frame.dropna(subset=["date", "open", "high", "low", "close"])
-    frame = frame[["date", "open", "high", "low", "close"]]
-    return frame.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-
-
-def remove_open_candle(frame, interval):
-    if frame.empty:
-        return frame
-    minutes = INTERVAL_MINUTES[interval]
-    now = pd.Timestamp.now(tz="UTC")
-    cutoff = frame.iloc[-1]["date"] + pd.Timedelta(minutes=minutes)
-    if cutoff > now:
-        return frame.iloc[:-1].reset_index(drop=True)
-    return frame
-
-
-def fetch_latest(symbol, interval, outputsize=500):
-    payload = api_request("time_series", {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": outputsize,
-        "format": "JSON",
-        "timezone": "UTC",
-        "order": "ASC"
-    })
+def fetch_timeframe(base, quote, interval, outputsize):
+    symbol = f'{base}/{quote}'
+    values, error = td_time_series(symbol, interval, outputsize)
     time.sleep(TD_SLEEP_SECONDS)
-    return remove_open_candle(parse_values(payload.get("values", [])), interval)
-
-
-def cache_path(pair, timeframe):
-    return os.path.join(DATA_DIR, pair.replace("/", "") + "_" + timeframe + ".csv")
-
-
-def read_cache(pair, timeframe):
-    path = cache_path(pair, timeframe)
-    if not os.path.exists(path):
-        return pd.DataFrame(columns=["date", "open", "high", "low", "close"])
-    frame = pd.read_csv(path)
-    frame["date"] = pd.to_datetime(frame["date"], utc=True, errors="coerce")
-    for col in ("open", "high", "low", "close"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    return frame.dropna().drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-
-
-def save_cache(pair, timeframe, frame):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    frame.drop_duplicates("date", keep="last").sort_values("date").to_csv(
-        cache_path(pair, timeframe), index=False
-    )
-
-
-def update_live_cache(pair):
-    output = {}
-    for label, interval in INTERVALS.items():
-        fresh = fetch_latest(pair, interval, 500)
-        cached = read_cache(pair, label)
-        combined = pd.concat([cached, fresh], ignore_index=True)
-        combined = combined.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-        save_cache(pair, label, combined)
-        output[label] = combined
-    return output
-
-
-def download_history(pair, years=2):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    path = cache_path(pair, "M5")
-    cached = read_cache(pair, "M5")
-    start = pd.Timestamp.now(tz="UTC") - pd.DateOffset(years=years)
-    now = pd.Timestamp.now(tz="UTC")
-    if not cached.empty and cached["date"].min() <= start and cached["date"].max() >= now - pd.Timedelta(days=2):
-        logging.info("%s historical M5 cache already covers the requested period.", pair)
-        return cached[cached["date"] >= start].reset_index(drop=True)
-
-    if not cached.empty and cached["date"].min() <= start:
-        latest = fetch_latest(pair, "5min", 5000)
-        cached = pd.concat([cached, latest], ignore_index=True).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-        save_cache(pair, "M5", cached)
-        if cached["date"].max() >= now - pd.Timedelta(days=2):
-            return cached[cached["date"] >= start].reset_index(drop=True)
-
-    end = pd.Timestamp.now(tz="UTC").floor("5min")
-    chunks = [cached] if not cached.empty else []
-    if not cached.empty:
-        end = min(end, cached["date"].min() - pd.Timedelta(minutes=5))
-    while end > start:
-        payload = api_request("time_series", {
-            "symbol": pair,
-            "interval": "5min",
-            "end_date": end.strftime("%Y-%m-%d %H:%M:%S"),
-            "outputsize": 5000,
-            "format": "JSON",
-            "timezone": "UTC",
-            "order": "DESC"
-        })
-        batch = parse_values(payload.get("values", []))
+    if values is None and error and (error.get('kind') == 'symbol'):
+        retry_values, _ = td_time_series(f'{base}{quote}', interval, outputsize)
         time.sleep(TD_SLEEP_SECONDS)
-        if batch.empty:
-            break
-        chunks.append(batch)
-        oldest = batch["date"].min()
-        logging.info("%s downloaded through %s", pair, oldest)
-        if oldest >= end:
-            break
-        end = oldest - pd.Timedelta(minutes=5)
-        if len(batch) < 5000:
-            break
-    combined = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
-    if combined.empty:
-        raise RuntimeError(f"No historical candles received for {pair}.")
-    combined = combined.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-    combined = combined[combined["date"] >= start].reset_index(drop=True)
-    save_cache(pair, "M5", combined)
-    return combined
+        if retry_values is not None:
+            values = retry_values
+    if values is None:
+        return (None, error)
+    df = values_to_df(values)
+    if df.empty:
+        return (None, {'error': 'API returned no usable OHLC candles', 'symbol': symbol, 'interval': interval})
+    return (drop_incomplete_latest_candle(df, interval), None)
 
-
-def resample_ohlc(m5, rule):
-    if m5.empty:
-        return m5.copy()
-    frame = m5.set_index("date").sort_index()
-    result = frame.resample(rule, label="right", closed="left").agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last"
-    }).dropna().reset_index()
-    return result
-
-
-def add_atr(frame, period=14):
-    d = frame.copy()
-    previous = d["close"].shift(1)
-    tr = pd.concat([
-        d["high"] - d["low"],
-        (d["high"] - previous).abs(),
-        (d["low"] - previous).abs()
-    ], axis=1).max(axis=1)
-    d["ATR"] = tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
-    return d
-
-
-def pivots(frame, left=2, right=2):
-    highs, lows = [], []
-    if len(frame) < left + right + 3:
-        return highs, lows
-    high = frame["high"].to_numpy()
-    low = frame["low"].to_numpy()
-    for i in range(left, len(frame) - right):
-        if high[i] > high[i-left:i].max() and high[i] >= high[i+1:i+right+1].max():
-            highs.append((i, float(high[i])))
-        if low[i] < low[i-left:i].min() and low[i] <= low[i+1:i+right+1].min():
-            lows.append((i, float(low[i])))
-    return highs, lows
-
-
-def structure_direction(frame):
-    if len(frame) < 30:
-        return "UNCLEAR", "Insufficient H4 history"
-    high_points, low_points = pivots(frame.tail(120).reset_index(drop=True))
-    if len(high_points) < 2 or len(low_points) < 2:
-        return "UNCLEAR", "Not enough confirmed swing points"
-    hh = high_points[-1][1] > high_points[-2][1]
-    hl = low_points[-1][1] > low_points[-2][1]
-    lh = high_points[-1][1] < high_points[-2][1]
-    ll = low_points[-1][1] < low_points[-2][1]
-    if hh and hl:
-        return "BULLISH", "H4 structure is making higher highs and higher lows"
-    if lh and ll:
-        return "BEARISH", "H4 structure is making lower highs and lower lows"
-    return "RANGING", "H4 swing structure is mixed"
-
-
-def detect_fvg(frame, direction=None, lookback=40):
-    if len(frame) < 3:
-        return None
-    start = max(2, len(frame) - lookback)
-    for i in range(len(frame) - 1, start - 1, -1):
-        atr = frame.iloc[i].get("ATR", np.nan)
-        min_gap = float(atr) * 0.08 if pd.notna(atr) else 0
-        if direction in (None, "BULLISH") and frame.iloc[i]["low"] > frame.iloc[i-2]["high"]:
-            low, high = float(frame.iloc[i-2]["high"]), float(frame.iloc[i]["low"])
-            if high - low >= min_gap and frame.iloc[i+1:]["low"].min() > low:
-                return {"direction": "BULLISH", "low": low, "high": high, "index": i}
-        if direction in (None, "BEARISH") and frame.iloc[i]["high"] < frame.iloc[i-2]["low"]:
-            low, high = float(frame.iloc[i]["high"]), float(frame.iloc[i-2]["low"])
-            if high - low >= min_gap and frame.iloc[i+1:]["high"].max() < high:
-                return {"direction": "BEARISH", "low": low, "high": high, "index": i}
+def quote_to_usd(base, quote, price):
+    if quote == 'USD':
+        return 1.0
+    if base == 'USD' and price and (price > 0):
+        return 1.0 / price
     return None
 
+def position_size(entry, stop, conversion, balance=None, risk_pct=None):
+    balance = ACCOUNT_BALANCE if balance is None else float(balance)
+    risk_pct = RISK_PER_TRADE_PCT if risk_pct is None else float(risk_pct)
+    risk_cash = balance * risk_pct
+    dist = abs(entry - stop)
+    if dist <= 0 or conversion is None or conversion <= 0:
+        return None
+    loss_per_lot = dist * CONTRACT_SIZE * conversion
+    raw = risk_cash / loss_per_lot
+    lots = math.floor(raw / LOT_STEP + 1e-09) * LOT_STEP
+    lots = round(lots, 2) if lots >= MIN_LOT - 1e-12 else 0.0
+    min_loss = MIN_LOT * loss_per_lot
+    return {'risk_cash': risk_cash, 'loss_per_lot': loss_per_lot, 'raw_lots': raw, 'lots': lots, 'units': int(round(lots * CONTRACT_SIZE)), 'min_lot_loss': min_loss, 'min_lot_pct': min_loss / balance * 100.0}
 
-def detect_qml(h1):
-    high_points, low_points = pivots(h1.tail(120).reset_index(drop=True))
-    points = [(i, "H", value) for i, value in high_points] + [(i, "L", value) for i, value in low_points]
-    points.sort(key=lambda item: item[0])
-    compressed = []
-    for item in points:
-        if compressed and compressed[-1][1] == item[1]:
-            previous = compressed[-1]
-            more_extreme = item[2] > previous[2] if item[1] == "H" else item[2] < previous[2]
-            if more_extreme:
-                compressed[-1] = item
-        else:
-            compressed.append(item)
-    if len(compressed) < 5:
-        return {"direction": None, "text": "No clear QML structure"}
-    recent = compressed[-5:]
-    pattern = "".join(item[1] for item in recent)
-    values = [item[2] for item in recent]
-    if pattern == "HLHLH" and values[2] > values[0] and values[3] < values[1] and values[4] < values[2]:
-        return {"direction": "BEARISH", "text": "Potential bearish QML; rejection and CHOCH confirmation required"}
-    if pattern == "LHLHL" and values[2] < values[0] and values[3] > values[1] and values[4] > values[2]:
-        return {"direction": "BULLISH", "text": "Potential bullish QML; rejection and CHOCH confirmation required"}
-    return {"direction": None, "text": "No clear QML structure"}
+def load_state():
+    try:
+        with open(STATE_FILE, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
+def save_state(state):
+    try:
+        with open(STATE_FILE, 'w', encoding='utf-8') as handle:
+            json.dump(state, handle, indent=1)
+    except OSError as exc:
+        logging.warning('Could not write signal state: %s', exc)
 
-def detect_supply_demand(h1):
-    d = add_atr(h1).reset_index(drop=True)
-    demand = None
-    supply = None
-    start = max(2, len(d) - 30)
-    for i in range(len(d) - 1, start - 1, -1):
-        row = d.iloc[i]
-        atr = row.get("ATR", np.nan)
-        if not np.isfinite(atr) or atr <= 0:
-            continue
-        body = abs(float(row["close"] - row["open"]))
-        if body < atr * 1.2:
-            continue
-        if row["close"] > row["open"] and demand is None:
-            prior = d.iloc[max(0, i - 5):i]
-            opposite = prior[prior["close"] < prior["open"]]
-            if not opposite.empty:
-                candle = opposite.iloc[-1]
-                demand = {"low": float(candle["low"]), "high": float(max(candle["open"], candle["close"]))}
-        if row["close"] < row["open"] and supply is None:
-            prior = d.iloc[max(0, i - 5):i]
-            opposite = prior[prior["close"] > prior["open"]]
-            if not opposite.empty:
-                candle = opposite.iloc[-1]
-                supply = {"low": float(min(candle["open"], candle["close"])), "high": float(candle["high"])}
-        if demand and supply:
-            break
-    return {"demand": demand, "supply": supply}
+def signal_key(pair, best):
+    return f"{pair}|{best['dir']}|{best['strategy']}|{best['anchor']}"
 
-
-
-def detect_liquidity_pools(h1):
-    d = h1.tail(120).reset_index(drop=True)
-    highs, lows = pivots(d)
-    atr = add_atr(d).iloc[-1].get("ATR", np.nan) if len(d) else np.nan
-    tolerance = max(float(atr) * 0.12, 1e-8) if np.isfinite(atr) else 1e-8
-    equal_highs = []
-    equal_lows = []
-    for points, output in ((highs, equal_highs), (lows, equal_lows)):
-        for i in range(len(points)):
-            for j in range(i + 1, len(points)):
-                if abs(points[i][1] - points[j][1]) <= tolerance:
-                    output.append((points[i][1] + points[j][1]) / 2)
-    last = float(d.iloc[-1]["close"])
-    above = min((x for x in equal_highs if x > last), default=None)
-    below = max((x for x in equal_lows if x < last), default=None)
-    daily = d.set_index("date").resample("1D").agg({"high": "max", "low": "min"}).dropna()
-    previous_day_high = float(daily.iloc[-2]["high"]) if len(daily) >= 2 else None
-    previous_day_low = float(daily.iloc[-2]["low"]) if len(daily) >= 2 else None
-    return {
-        "equal_high": round(float(above), 6) if above is not None else None,
-        "equal_low": round(float(below), 6) if below is not None else None,
-        "previous_day_high": previous_day_high,
-        "previous_day_low": previous_day_low,
-        "text": f"Buy-side pool near {above:.5f}" if above is not None else "No clear equal-high pool above price",
-        "sell_text": f"Sell-side pool near {below:.5f}" if below is not None else "No clear equal-low pool below price",
-        "previous_day_text": f"Previous day high {previous_day_high:.5f}; low {previous_day_low:.5f}" if previous_day_high is not None else "Previous-day levels unavailable"
-    }
-
-
-def detect_displacement(h1):
-    d = add_atr(h1).reset_index(drop=True)
-    if len(d) < 20:
-        return {"direction": None, "text": "Insufficient candles"}
-    row = d.iloc[-1]
-    atr = row.get("ATR", np.nan)
-    if not np.isfinite(atr) or atr <= 0:
-        return {"direction": None, "text": "ATR unavailable"}
-    body = abs(float(row["close"] - row["open"]))
-    candle_range = max(float(row["high"] - row["low"]), 1e-12)
-    if body >= atr * 1.2 and body / candle_range >= 0.65:
-        direction = "BULLISH" if row["close"] > row["open"] else "BEARISH"
-        return {"direction": direction, "text": f"{direction} displacement candle; body {body / atr:.2f} ATR"}
-    return {"direction": None, "text": "No strong displacement on latest H1 candle"}
-
-
-def detect_order_block_breaker(h1):
-    d = add_atr(h1).reset_index(drop=True)
-    result = {"order_block": None, "breaker": None, "text": "No fresh order block or breaker identified"}
-    if len(d) < 25:
-        return result
-    start = max(5, len(d) - 18)
-    for i in range(len(d) - 1, start - 1, -1):
-        row = d.iloc[i]
-        atr = row.get("ATR", np.nan)
-        if not np.isfinite(atr) or atr <= 0:
-            continue
-        body = abs(float(row["close"] - row["open"]))
-        if body < atr * 1.2:
-            continue
-        direction = "BULLISH" if row["close"] > row["open"] else "BEARISH"
-        prior = d.iloc[max(0, i - 5):i]
-        opposite = prior[prior.apply(lambda x: x["close"] < x["open"] if direction == "BULLISH" else x["close"] > x["open"], axis=1)]
-        if opposite.empty:
-            continue
-        candle = opposite.iloc[-1]
-        zone = {"low": float(candle["low"]), "high": float(candle["high"]), "direction": direction}
-        later = d.iloc[i + 1:]
-        invalid = (later["close"] < zone["low"]).any() if direction == "BULLISH" else (later["close"] > zone["high"]).any()
-        if invalid:
-            result["breaker"] = {**zone, "direction": "BEARISH" if direction == "BULLISH" else "BULLISH"}
-            result["text"] = "Former order block invalidated; potential breaker block"
-        else:
-            result["order_block"] = zone
-            result["text"] = f"Potential {direction.lower()} order block identified"
-        return result
-    return result
-
-
-def detect_premium_discount(h1):
-    d = h1.tail(50)
-    if len(d) < 10:
-        return {"zone": "UNKNOWN", "position": None, "text": "Insufficient range data"}
-    high = float(d["high"].max())
-    low = float(d["low"].min())
-    current = float(d.iloc[-1]["close"])
-    midpoint = (high + low) / 2
-    position = (current - low) / max(high - low, 1e-12)
-    zone = "DISCOUNT" if current < midpoint else "PREMIUM"
-    return {"zone": zone, "position": round(position * 100, 1), "midpoint": midpoint,
-            "text": f"Price in {zone.lower()} half of recent H1 range ({position * 100:.1f}% from range low)"}
-
-
-def detect_session_liquidity(h1):
-    if h1.empty:
-        return {"session": "UNKNOWN", "text": "No session data"}
-    stamp = pd.Timestamp(h1.iloc[-1]["date"])
-    hour = stamp.hour
-    if 0 <= hour < 7:
-        session_name = "ASIAN"
-    elif 7 <= hour < 12:
-        session_name = "LONDON"
-    elif 12 <= hour < 16:
-        session_name = "NEW YORK / LONDON OVERLAP"
-    elif 16 <= hour < 21:
-        session_name = "NEW YORK"
-    else:
-        session_name = "QUIET / ROLLOVER"
-    day = stamp.floor("D")
-    asia = h1[(h1["date"] >= day) & (h1["date"] < day + pd.Timedelta(hours=7))]
-    current = float(h1.iloc[-1]["close"])
-    note = f"Current UTC session: {session_name}"
-    if len(asia) >= 3 and hour >= 7:
-        ah, al = float(asia["high"].max()), float(asia["low"].min())
-        london_ny = h1[(h1["date"] >= day + pd.Timedelta(hours=7)) & (h1["date"] <= stamp)].tail(10)
-        swept_high = not london_ny.empty and float(london_ny["high"].max()) > ah and current < ah
-        swept_low = not london_ny.empty and float(london_ny["low"].min()) < al and current > al
-        if swept_high:
-            note += "; possible bearish Judas-style sweep above Asian high and return inside"
-        elif swept_low:
-            note += "; possible bullish Judas-style sweep below Asian low and return inside"
-        elif current > ah:
-            note += "; price above today's Asian range"
-        elif current < al:
-            note += "; price below today's Asian range"
-        else:
-            note += "; price remains inside today's Asian range"
-        return {"session": session_name, "asia_high": ah, "asia_low": al,
-                "judas_direction": "BEARISH" if swept_high else "BULLISH" if swept_low else None,
-                "text": note}
-    return {"session": session_name, "text": note}
-
-
-def detect_inducement(h1, pools):
-    if len(h1) < 25:
-        return {"direction": None, "text": "Insufficient data for inducement check"}
-    recent = h1.tail(12)
-    last = recent.iloc[-1]
-    direction = None
-    if pools.get("equal_low") is not None and float(last["low"]) < pools["equal_low"] and float(last["close"]) > pools["equal_low"]:
-        direction = "BULLISH"
-    elif pools.get("equal_high") is not None and float(last["high"]) > pools["equal_high"] and float(last["close"]) < pools["equal_high"]:
-        direction = "BEARISH"
-    return {"direction": direction, "text": f"Potential {direction.lower()} inducement sweep" if direction else "No fresh inducement sweep confirmed"}
-
-def detect_sweep_choch(h1):
-    result = {"direction": None, "sweep": "No recent sweep", "choch": "No CHOCH", "level": None,
-              "extreme": None, "fvg": None, "zone": None, "age": None}
-    if len(h1) < 45:
-        return result
-    d = add_atr(h1).reset_index(drop=True)
-    n = len(d)
-    start = max(20, n - 24)
-    candidates = []
-    for i in range(start, n):
-        prior = d.iloc[max(0, i-20):i]
-        if len(prior) < 10:
-            continue
-        atr = d.iloc[i]["ATR"]
-        if not np.isfinite(atr) or atr <= 0:
-            continue
-        ph, pl = float(prior["high"].max()), float(prior["low"].min())
-        row = d.iloc[i]
-        bull = pl - row["low"] >= atr * 0.08 and row["close"] > pl
-        bear = row["high"] - ph >= atr * 0.08 and row["close"] < ph
-        if bull and not bear:
-            candidates.append(("BULLISH", i, pl, float(row["low"])))
-        elif bear and not bull:
-            candidates.append(("BEARISH", i, ph, float(row["high"])))
-    for direction, idx, level, extreme in reversed(candidates):
-        if n - 1 - idx > max(1, int(SIGNAL_EXPIRY_HOURS)):
-            continue
-        post = d.iloc[idx+1:]
-        if post.empty:
-            continue
-        before = d.iloc[:idx]
-        phs, pls = pivots(before)
-        if direction == "BULLISH" and phs:
-            choch_level = phs[-1][1]
-            broken = np.where(post["close"].to_numpy() > choch_level)[0]
-            invalid = post["low"].min() < extreme
-        elif direction == "BEARISH" and pls:
-            choch_level = pls[-1][1]
-            broken = np.where(post["close"].to_numpy() < choch_level)[0]
-            invalid = post["high"].max() > extreme
-        else:
-            continue
-        if len(broken) == 0 or invalid:
-            continue
-        age = len(post) - 1 - int(broken[0])
-        if age > 12:
-            continue
-        fvg = detect_fvg(d, direction, lookback=50)
-        recent = d.iloc[:-2].tail(80).reset_index(drop=True)
-        sh, sl = pivots(recent)
-        reference = extreme
-        if direction == "BULLISH" and sl:
-            reference = min(reference, sl[-1][1])
-        if direction == "BEARISH" and sh:
-            reference = max(reference, sh[-1][1])
-        result.update({
-            "direction": direction,
-            "sweep": f"{direction} liquidity sweep of {level:.5f}",
-            "choch": f"Confirmed {direction.lower()} CHOCH at {choch_level:.5f}, {age} H1 candle(s) ago",
-            "level": float(level),
-            "extreme": float(extreme),
-            "fvg": fvg,
-            "zone": float(reference),
-            "age": age
-        })
-        return result
-    return result
-
-
-def detect_continuation(h1):
-    result = {"direction": None, "bos": "No recent BOS", "retest": "No SBR/RBS retest",
-              "level": None, "fakeout": "No recent fakeout", "liquidity_run": "No confirmed run"}
-    if len(h1) < 45:
-        return result
-    d = add_atr(h1).reset_index(drop=True)
-    n = len(d)
-    events = []
-    for i in range(max(20, n-36), n):
-        prior = d.iloc[max(0, i-20):i]
-        if len(prior) < 15:
-            continue
-        ph, pl = float(prior["high"].max()), float(prior["low"].min())
-        if d.iloc[i]["close"] > ph and d.iloc[i-1]["close"] <= ph:
-            events.append(("BULLISH", i, ph))
-        elif d.iloc[i]["close"] < pl and d.iloc[i-1]["close"] >= pl:
-            events.append(("BEARISH", i, pl))
-    for direction, idx, level in reversed(events):
-        if n - 1 - idx > max(1, int(SIGNAL_EXPIRY_HOURS)):
-            continue
-        later = d.iloc[idx+1:]
-        if later.empty:
-            continue
-        if direction == "BULLISH":
-            failed = (later["close"] <= level).any()
-            touched = ((later["low"] <= level + d.iloc[idx]["ATR"] * 0.25) & (later["close"] > level)).any()
-            fake = ((d.iloc[max(0, idx-10):idx+1]["high"] > level) &
-                    (d.iloc[max(0, idx-10):idx+1]["close"] < level)).any()
-            label = "RBS"
-        else:
-            failed = (later["close"] >= level).any()
-            touched = ((later["high"] >= level - d.iloc[idx]["ATR"] * 0.25) & (later["close"] < level)).any()
-            fake = ((d.iloc[max(0, idx-10):idx+1]["low"] < level) &
-                    (d.iloc[max(0, idx-10):idx+1]["close"] > level)).any()
-            label = "SBR"
-        if failed:
-            continue
-        result.update({
-            "direction": direction if touched else None,
-            "bos": f"{direction} BOS close beyond {level:.5f}",
-            "retest": f"{label} retest confirmed" if touched else f"Waiting for {label} retest",
-            "level": float(level),
-            "liquidity_run": "Breakout held beyond structure" if len(later) else "Awaiting follow-through",
-            "fakeout": "Potential failed breakout detected" if fake else "No separate fakeout detected"
-        })
-        return result
-    return result
-
-
-def candle_confirmation(m5, direction):
-    if len(m5) < 3:
-        return False, "Not enough M5 candles"
-    previous, current = m5.iloc[-2], m5.iloc[-1]
-    bullish_engulf = (previous["close"] < previous["open"] and current["close"] > current["open"]
-                      and current["open"] <= previous["close"] and current["close"] >= previous["open"])
-    bearish_engulf = (previous["close"] > previous["open"] and current["close"] < current["open"]
-                      and current["open"] >= previous["close"] and current["close"] <= previous["open"])
-    if direction == "BULLISH" and bullish_engulf:
-        return True, "Bullish M5 engulfing confirmation"
-    if direction == "BEARISH" and bearish_engulf:
-        return True, "Bearish M5 engulfing confirmation"
-    body = abs(current["close"] - current["open"])
-    candle_range = max(current["high"] - current["low"], 1e-12)
-    if direction == "BULLISH" and current["close"] > current["open"] and body / candle_range >= 0.65:
-        return True, "Strong bullish M5 rejection candle"
-    if direction == "BEARISH" and current["close"] < current["open"] and body / candle_range >= 0.65:
-        return True, "Strong bearish M5 rejection candle"
-    return False, "Waiting for M5 candle confirmation"
-
-
-def analyze_frames(frames, pair):
-    h4, h1, m15, m5 = (frames[x] for x in ("H4", "H1", "M15", "M5"))
-    h4_dir, h4_text = structure_direction(h4)
-    reversal = detect_sweep_choch(h1)
-    continuation = detect_continuation(h1)
-    candidates = []
-    if reversal["direction"]:
-        candidates.append(("REVERSAL", reversal["direction"], reversal))
-    if continuation["direction"]:
-        candidates.append(("CONTINUATION", continuation["direction"], continuation))
-    qml = detect_qml(h1)
-    zones = detect_supply_demand(h1)
-    pools = detect_liquidity_pools(h1)
-    displacement = detect_displacement(h1)
-    blocks = detect_order_block_breaker(h1)
-    premium_discount = detect_premium_discount(h1)
-    session = detect_session_liquidity(h1)
-    inducement = detect_inducement(h1, pools)
-    if not candidates:
-        pending_direction = None
-        pending_score = 0
-        pending_reasons = []
-        if continuation.get("level") is not None and "BOS close beyond" in continuation.get("bos", ""):
-            pending_direction = "BULLISH" if continuation["bos"].startswith("BULLISH") else "BEARISH"
-            pending_score += 30
-            pending_reasons.append("H1 BOS identified")
-            if "retest confirmed" in continuation.get("retest", ""):
-                pending_score += 20
-                pending_reasons.append("SBR/RBS retest confirmed")
+def outcome_since(frames, rec):
+    m5 = frames['M5'].copy()
+    issued = pd.Timestamp(rec['issued'])
+    expires = pd.Timestamp(rec['expires'])
+    m5 = m5[(m5['date'] >= issued) & (m5['date'] < expires)].sort_values('date')
+    if m5.empty:
+        return 'expired (no valid candles)' if pd.Timestamp.now(tz='UTC') >= expires else 'pending'
+    bull = rec['dir'] == BULL
+    filled = False
+    for row in m5.itertuples(index=False):
+        op, hi, lo = float(row.open), float(row.high), float(row.low)
+        if not filled:
+            if rec['entry_mode'] == 'MARKET':
+                filled = True
+            elif (lo <= rec['entry']) if bull else (hi >= rec['entry']):
+                filled = True
             else:
-                pending_reasons.append("SBR/RBS retest still pending")
-            if h4_dir == pending_direction:
-                pending_score += 10
-                pending_reasons.append("H4 structure aligned")
-            elif h4_dir == "RANGING":
-                pending_score += 5
-                pending_reasons.append("H4 ranging context")
-            if qml.get("direction") == pending_direction:
-                pending_score += 8
-                pending_reasons.append("QML direction agrees")
-            if inducement.get("direction") == pending_direction:
-                pending_score += 10
-                pending_reasons.append("Inducement/liquidity sweep agrees")
-            if displacement.get("direction") == pending_direction:
-                pending_score += 8
-                pending_reasons.append("Directional displacement detected")
-            block = blocks.get("order_block") or blocks.get("breaker")
-            if block and block.get("direction") == pending_direction:
-                pending_score += 5
-                pending_reasons.append("Directional order block/breaker zone identified")
-            if premium_discount.get("zone") == ("DISCOUNT" if pending_direction == "BULLISH" else "PREMIUM"):
-                pending_score += 5
-                pending_reasons.append("Premium/discount location supports direction")
-            zone = zones.get("demand") if pending_direction == "BULLISH" else zones.get("supply")
-            if zone:
-                pending_score += 5
-                pending_reasons.append("Directional supply/demand zone identified")
-            m15_ok, m15_text = candle_confirmation(m15.tail(3).reset_index(drop=True), pending_direction)
-            m5_ok, m5_text = candle_confirmation(m5, pending_direction)
-            if m15_ok:
-                pending_score += 10
-                pending_reasons.append("M15 confirmation")
-            if m5_ok:
-                pending_score += 15
-                pending_reasons.append("M5 confirmation")
-            pending_score = min(100, pending_score)
-            reason = "; ".join(pending_reasons)
-            decision = "WATCHLIST"
-        elif reversal.get("sweep", "No recent sweep") != "No recent sweep":
-            pending_score = 20
-            reason = "Liquidity sweep detected, but CHOCH is not confirmed"
-            decision = "WATCHLIST"
-        else:
-            reason = "No active H1 reversal or continuation event"
-            decision = "HOLD"
-        return {"pair": pair, "decision": decision, "reason": reason,
-                "h4_direction": h4_dir, "h4_reason": h4_text, "reversal": reversal,
-                "continuation": continuation, "qml": qml, "zones": zones,
-                "pools": pools, "displacement": displacement, "blocks": blocks,
-                "premium_discount": premium_discount, "session": session, "inducement": inducement,
-                "score": pending_score if decision == "WATCHLIST" else None,
-                "score_label": "Setup development score; not a probability" if decision == "WATCHLIST" else "Not scored",
-                "entry": None, "stop": None, "target": None, "lot": 0, "risk_usd": 0,
-                "as_of": str(m5.iloc[-1]["date"])}
+                if (hi >= rec['tp']) if bull else (lo <= rec['tp']):
+                    return 'cancelled (target reached before entry)'
+                continue
+        stop_hit = lo <= rec['stop'] if bull else hi >= rec['stop']
+        target_hit = hi >= rec['tp'] if bull else lo <= rec['tp']
+        if stop_hit:
+            return 'stop level reached'
+        if target_hit:
+            return 'target reached'
+    if filled:
+        return 'entry filled; neither stop nor target reached yet'
+    return 'waiting for limit fill' if pd.Timestamp.now(tz='UTC') < expires else 'expired (limit not filled)'
 
-    best = None
-    highest_candidate_score = 0
-    highest_candidate_details = None
-    for kind, direction, setup in candidates:
-        score = 0
-        reasons = []
-        if h4_dir == direction:
-            score += 15
-            reasons.append("H4 structure aligned")
-        elif h4_dir == "RANGING":
-            score += 8
-            reasons.append("H4 ranging context")
-        else:
-            score += 10
-            reasons.append("H4 disagreement retained as context")
-        if kind == "REVERSAL":
-            score += 25
-            reasons.append("Liquidity sweep and CHOCH")
-            if setup.get("fvg"):
-                score += 8
-                reasons.append("Unfilled directional FVG")
-        else:
-            score += 25
-            reasons.append("BOS and SBR/RBS retest")
-        if inducement.get("direction") == direction:
-            score += 8
-            reasons.append("Inducement/liquidity evidence agrees")
-        if displacement.get("direction") == direction:
-            score += 8
-            reasons.append("Directional displacement")
-        block = blocks.get("order_block") or blocks.get("breaker")
-        if block and block.get("direction") == direction:
-            score += 5
-            reasons.append("Order block/breaker confluence")
-        if premium_discount.get("zone") == ("DISCOUNT" if direction == "BULLISH" else "PREMIUM"):
-            score += 5
-            reasons.append("Premium/discount location supports direction")
-        m15_ok, m15_text = candle_confirmation(m15.tail(3).reset_index(drop=True), direction)
-        m5_ok, m5_text = candle_confirmation(m5, direction)
-        if m15_ok:
-            score += 15
-            reasons.append("M15 confirmation")
-        if m5_ok:
-            score += 25
-            reasons.append("M5 confirmation")
-        if qml.get("direction") == direction:
-            score += 5
-            reasons.append("QML structure supports direction")
-        zone = zones.get("demand") if direction == "BULLISH" else zones.get("supply")
-        if zone:
-            reasons.append("Relevant supply/demand zone mapped")
-            score += 3
-        score = min(100, score)
-        candidate = (score, kind, direction, setup, reasons, m15_ok, m15_text, m5_text)
-        if score > highest_candidate_score:
-            highest_candidate_score = score
-            highest_candidate_details = candidate
-        if score >= 70 and m5_ok:
-            if best is None or candidate[0] > best[0]:
-                best = candidate
+def apply_state(pair, best, frames, state, now):
+    key = signal_key(pair, best)
+    valid = timedelta(hours=SIGNAL_VALID_HOURS)
+    rec = state.get(key)
+    if rec is None:
+        state[key] = {'pair': pair, 'dir': best['dir'], 'side': best['side'], 'strategy': best['strategy'], 'issued': now.isoformat(), 'expires': (now + valid).isoformat(), 'entry': best['entry'], 'stop': best['stop'], 'tp': best['tp'], 'entry_mode': best['entry_mode'], 'score': best['score']}
+        return ('NEW', state[key])
+    issued = pd.Timestamp(rec['issued'])
+    expires = pd.Timestamp(rec['expires'])
+    if now < expires:
+        return ('ACTIVE', rec)
+    return ('EXPIRED', rec)
 
-    if best is None:
-        pending = highest_candidate_details
-        return {"pair": pair, "decision": "WATCHLIST", "reason": "Setup detected but entry confirmation or minimum quality threshold is not met",
-                "h4_direction": h4_dir, "h4_reason": h4_text, "reversal": reversal,
-                "continuation": continuation, "qml": qml, "zones": zones,
-                "pools": pools, "displacement": displacement, "blocks": blocks,
-                "premium_discount": premium_discount, "session": session, "inducement": inducement,
-                "score": highest_candidate_score,
-                "score_label": "Setup development score; not a probability",
-                "pending_setup": pending[1] if pending else None,
-                "pending_direction": pending[2] if pending else None,
-                "pending_reasons": pending[4] if pending else [],
-                "m15_confirmation": pending[6] if pending else "Unavailable",
-                "m5_confirmation": pending[7] if pending else "Unavailable",
-                "entry": None, "stop": None, "target": None, "lot": 0,
-                "risk_usd": 0, "as_of": str(m5.iloc[-1]["date"])}
+def prune_state(state, now):
+    keep = timedelta(hours=STATE_KEEP_HOURS)
+    for key in [k for k, v in state.items() if now - pd.Timestamp(v['issued']) > keep]:
+        del state[key]
 
-    score, kind, direction, setup, reasons, m15_ok, m15_text, m5_text = best
-    entry = float(m5.iloc[-1]["close"])
-    h1_atr = add_atr(h1).iloc[-1]["ATR"]
-    if not np.isfinite(h1_atr) or h1_atr <= 0:
-        return {"pair": pair, "decision": "HOLD", "reason": "H1 ATR unavailable",
-                "h4_direction": h4_dir, "h4_reason": h4_text, "reversal": reversal,
-                "continuation": continuation, "score": score, "entry": None, "stop": None,
-                "target": None, "lot": 0, "risk_usd": 0, "as_of": str(m5.iloc[-1]["date"])}
-
-    structure_level = setup.get("extreme") if kind == "REVERSAL" else setup.get("level")
-    buffer = 0.25 if kind == "REVERSAL" else 0.5
-    if structure_level is not None:
-        stop = structure_level - h1_atr * buffer if direction == "BULLISH" else structure_level + h1_atr * buffer
-        distance = abs(entry - stop)
-        if distance < h1_atr * 0.25 or distance > h1_atr * 3.5:
-            distance = h1_atr * 1.5
-            stop = entry - distance if direction == "BULLISH" else entry + distance
-    else:
-        distance = h1_atr * 1.5
-        stop = entry - distance if direction == "BULLISH" else entry + distance
-    target = entry + distance * MIN_RR if direction == "BULLISH" else entry - distance * MIN_RR
-    pip = 0.01 if "JPY" in pair else 0.0001
-    stop_pips = distance / pip
-    risk_budget = ACCOUNT_BALANCE * RISK_PERCENT / 100
-    pip_value_per_lot = CONTRACT_SIZE * pip
-    quote = pair.split("/")[1]
-    conversion = 1.0 if quote == "USD" else None
-    if quote != "USD":
-        conversion = 1.0 / entry if pair.startswith("USD/") else None
-    if conversion is None:
-        lot = 0.0
-        estimated_risk = None
-    else:
-        raw_lot = risk_budget / (stop_pips * pip_value_per_lot * conversion)
-        lot = np.floor(raw_lot / LOT_STEP) * LOT_STEP
-        lot = min(float(lot), MAX_LOT)
-        if lot < MIN_LOT:
-            lot = 0.0
-        estimated_risk = stop_pips * pip_value_per_lot * conversion * lot if lot else 0.0
-    decision = "BUY" if direction == "BULLISH" else "SELL"
-    reason = f"{kind}; " + "; ".join(reasons) + f"; {m5_text}"
-    if lot == 0:
-        decision = "WATCHLIST"
-        reason += "; minimum broker lot would exceed the 1% risk budget or quote conversion is unavailable"
-    return {
-        "pair": pair, "decision": decision, "reason": reason, "h4_direction": h4_dir,
-        "h4_reason": h4_text, "reversal": reversal, "continuation": continuation,
-        "qml": qml, "zones": zones, "pools": pools, "displacement": displacement,
-        "blocks": blocks, "premium_discount": premium_discount, "session": session,
-        "inducement": inducement, "setup_type": kind, "direction": direction, "score": score, "entry": entry,
-        "stop": float(stop), "target": float(target), "rr": MIN_RR, "lot": float(lot),
-        "risk_usd": estimated_risk, "risk_budget": risk_budget, "as_of": str(m5.iloc[-1]["date"]),
-        "m15_confirmation": m15_text, "m5_confirmation": m5_text
-    }
-
-
-def fetch_news(currency):
-    if currency in news_cache:
-        return news_cache[currency]
-    if news_client is None:
-        return None, []
-    scores, headlines = [], []
-    for keyword in NEWS_KEYWORDS.get(currency, [currency])[:2]:
+def _get_news():
+    global _news_client, _vader
+    if _news_client is None and NEWSAPI_KEY:
         try:
-            response = news_client.get_everything(
-                q=keyword,
-                language="en",
-                from_param=(datetime.now(timezone.utc) - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%S"),
-                sort_by="publishedAt",
-                page_size=5
-            )
-            for article in response.get("articles", []):
-                title = (article.get("title") or "").strip()
-                description = (article.get("description") or "").strip()
-                text = f"{title} {description}".strip()
-                if text:
-                    value = vader.polarity_scores(text)["compound"]
-                    scores.append(value)
-                    headlines.append((title, value, article.get("url", "")))
-            time.sleep(1)
-        except Exception as exc:
-            logging.warning("NewsAPI error for %s: %s", currency, redact(exc))
-    result = (float(np.mean(scores)) if scores else None, headlines[:5])
-    news_cache[currency] = result
-    return result
+            from newsapi import NewsApiClient
+            _news_client = NewsApiClient(api_key=NEWSAPI_KEY)
+        except ImportError:
+            logging.warning('newsapi-python is not installed; news sentiment disabled')
+    if _vader is None:
+        try:
+            from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+            _vader = SentimentIntensityAnalyzer()
+        except ImportError:
+            logging.warning('vaderSentiment is not installed; news sentiment disabled')
+    return (_news_client, _vader)
 
+def fetch_news_for_keyword(keyword, hours=72, page_size=6):
+    client, vader = _get_news()
+    if client is None or vader is None:
+        return (None, [])
+    try:
+        end = datetime.now(timezone.utc).replace(tzinfo=None)
+        start = end - timedelta(hours=hours)
+        response = client.get_everything(q=keyword, language='en', from_param=start.isoformat(timespec='seconds'), to=end.isoformat(timespec='seconds'), sort_by='publishedAt', page_size=page_size)
+        scores, heads = ([], [])
+        for art in response.get('articles', []):
+            title = (art.get('title') or '').strip()
+            text = f"{title} {(art.get('description') or '').strip()}".strip()
+            if not text:
+                continue
+            comp = vader.polarity_scores(text)['compound']
+            scores.append(comp)
+            heads.append((title, comp, art.get('url', '')))
+        return (sum(scores) / len(scores) if scores else None, heads)
+    except Exception as exc:
+        logging.warning('NewsAPI issue for %s: %s', keyword, redact(exc))
+        return (None, [])
 
-def pair_news(base, quote):
-    a, ah = fetch_news(base)
-    b, bh = fetch_news(quote)
-    if a is None and b is None:
-        return None, []
-    return (a or 0) - (b or 0), ah[:3] + bh[:3]
+def currency_sentiment(ccy):
+    if ccy in _currency_news_cache:
+        return _currency_news_cache[ccy]
+    scores, heads, seen = ([], [], set())
+    for kw in CURRENCY_NEWS_KEYWORDS.get(ccy, [ccy])[:NEWS_MAX_KEYWORDS_PER_CCY]:
+        avg, arts = fetch_news_for_keyword(kw, hours=NEWS_LOOKBACK_HOURS)
+        if _news_client is not None:
+            time.sleep(NEWS_SLEEP_SECONDS)
+        if avg is not None:
+            scores.append(avg)
+        for title, comp, url in arts:
+            if url and url in seen:
+                continue
+            seen.add(url)
+            heads.append((f'[{ccy}] {title}', comp, url))
+    res = (sum(scores) / len(scores) if scores else None, heads[:4])
+    _currency_news_cache[ccy] = res
+    return res
 
+def pair_sentiment(base, quote):
+    if not NEWSAPI_KEY:
+        return (None, [])
+    b, bh = currency_sentiment(base)
+    q, qh = currency_sentiment(quote)
+    if b is None and q is None:
+        return (None, [])
+    return ((b or 0.0) - (q or 0.0), bh[:3] + qh[:3])
 
-def news_text(score):
+def sentiment_label(score):
     if score is None:
-        return "No relevant news data"
-    if score >= 0.2:
-        return f"Positive for pair ({score:+.2f})"
-    if score <= -0.2:
-        return f"Negative for pair ({score:+.2f})"
-    return f"Neutral ({score:+.2f})"
+        return 'no news data'
+    word = 'bullish for the pair' if score >= 0.2 else 'bearish for the pair' if score <= -0.2 else 'neutral'
+    return f'{word} ({score:+.2f})'
 
+def analyze_pair(pair_name, base, quote):
+    frames, errors = ({}, {})
+    for label, (interval, size, _) in TIMEFRAMES.items():
+        df, err = fetch_timeframe(base, quote, interval, size)
+        if df is None:
+            errors[label] = err
+        else:
+            frames[label] = df
+    need = {k: MIN_BARS[k] for k in TIMEFRAMES}
+    short = [k for k in TIMEFRAMES if k not in frames or len(frames[k]) < need[k]]
+    if short:
+        return (None, frames, redact(f"{pair_name}: missing/insufficient data for {', '.join(short)}; API details: {errors}"))
+    ctx = Ctx(frames)
+    now = pd.Timestamp.now(tz='UTC')
+    res = evaluate(ctx, now)
+    res['pair'] = pair_name
+    res['news'] = pair_sentiment(base, quote)
+    res['conversion'] = quote_to_usd(base, quote, res['price'])
+    return (res, frames, None)
 
-def log_signal(result):
-    fields = ["generated_utc", "pair", "decision", "setup_type", "score", "entry", "stop", "target", "lot", "risk_usd"]
-    exists = os.path.exists(SIGNAL_LOG_FILE)
-    with open(SIGNAL_LOG_FILE, "a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        if not exists:
-            writer.writeheader()
-        writer.writerow({
-            "generated_utc": datetime.now(timezone.utc).isoformat(),
-            "pair": result.get("pair"),
-            "decision": result.get("decision"),
-            "setup_type": result.get("setup_type", ""),
-            "score": result.get("score", 0),
-            "entry": result.get("entry", ""),
-            "stop": result.get("stop", ""),
-            "target": result.get("target", ""),
-            "lot": result.get("lot", 0),
-            "risk_usd": result.get("risk_usd", 0)
-        })
+def log_signal(row):
+    fields = ['generated_utc', 'pair', 'status', 'side', 'strategy', 'score', 'entry_mode', 'entry', 'stop', 'target', 'lots', 'expires_utc', 'state']
+    new_file = not os.path.exists(SIGNAL_LOG_FILE)
+    try:
+        with open(SIGNAL_LOG_FILE, 'a', newline='', encoding='utf-8') as handle:
+            w = csv.DictWriter(handle, fieldnames=fields)
+            if new_file:
+                w.writeheader()
+            w.writerow({k: row.get(k, '') for k in fields})
+    except OSError as exc:
+        logging.warning('Could not write signal log: %s', exc)
 
+def fmt_px(x):
+    return f'{x:.3f}' if x is not None and x > 20 else f'{x:.5f}'
 
-def live_report():
-    validate_config(True)
-    lines = [
-        f"FOREX PRICE ACTION REPORT — {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}",
-        "Pairs: EUR/USD, GBP/USD, USD/JPY, USD/CHF, AUD/USD, USD/CAD",
-        "Timeframes: H4, H1, M15, M5",
-        "Approach: reversal and continuation are assessed independently; H4 disagreement is context, not an automatic rejection.",
-        f"Reference balance: ${ACCOUNT_BALANCE:.2f} | Risk: {RISK_PERCENT:.2f}% | Minimum RR: {MIN_RR:.1f}:1",
-        f"Signals expire after {SIGNAL_EXPIRY_HOURS:.1f} hours. Suggestions only; no trades are placed.",
-        "=" * 72
-    ]
-    for pair, base, quote in PAIRS:
-        try:
-            frames = update_live_cache(pair)
-            missing = [tf for tf in INTERVALS if len(frames.get(tf, [])) < 60]
-            if missing:
-                lines.append(f"\n{pair}: insufficient data for {', '.join(missing)}")
-                continue
-            latest = frames["M5"].iloc[-1]["date"]
-            age = (pd.Timestamp.now(tz="UTC") - (latest + pd.Timedelta(minutes=5))).total_seconds() / 60
-            if age > STALE_MINUTES:
-                lines.append(f"\n{pair}: HOLD — feed stale by {age:.0f} minutes.")
-                continue
-            result = analyze_frames(frames, pair)
-            sentiment, headlines = pair_news(base, quote)
-            lines.extend([
-                "",
-                f"{pair} | Price: {frames['M5'].iloc[-1]['close']:.5f} | {result['as_of']}",
-                f"H4: {result['h4_direction']} — {result['h4_reason']}",
-                f"H1 QML: {result.get('qml', {}).get('text', 'Unavailable')}",
-                f"H1 demand zone: {result.get('zones', {}).get('demand') or 'Not identified'}",
-                f"H1 supply zone: {result.get('zones', {}).get('supply') or 'Not identified'}",
-                f"Liquidity pools: {result.get('pools', {}).get('text', 'Unavailable')} | {result.get('pools', {}).get('sell_text', '')} | {result.get('pools', {}).get('previous_day_text', '')}",
-                f"Inducement: {result.get('inducement', {}).get('text', 'Unavailable')}",
-                f"Displacement: {result.get('displacement', {}).get('text', 'Unavailable')}",
-                f"Order block / breaker: {result.get('blocks', {}).get('text', 'Unavailable')}",
-                f"Premium / discount: {result.get('premium_discount', {}).get('text', 'Unavailable')}",
-                f"Session liquidity: {result.get('session', {}).get('text', 'Unavailable')}",
-                f"Reversal: {result['reversal']['sweep']} | {result['reversal']['choch']}",
-                f"Reversal zone/FVG: {result['reversal'].get('fvg') or 'No aligned unfilled FVG'}",
-                f"Continuation: {result['continuation']['bos']} | {result['continuation']['retest']}",
-                f"Liquidity run: {result['continuation']['liquidity_run']}",
-                f"Fakeout: {result['continuation']['fakeout']}",
-                f"News: {news_text(sentiment)}",
-                f"DECISION: {result['decision']} | {result.get('score_label', 'Setup development score; not a probability')}: {str(result.get('score')) + '/100' if result.get('score') is not None else 'Not scored'}",
-                f"Reason: {result['reason']}"
-            ])
-            if result.get("entry") is not None and result["decision"] in ("BUY", "SELL"):
-                generated = pd.Timestamp.now(tz="UTC")
-                expires = generated + pd.Timedelta(hours=SIGNAL_EXPIRY_HOURS)
-                lines.extend([
-                    f"Signal generated: {generated.isoformat()}",
-                    f"Signal expires: {expires.isoformat()}",
-                    f"Entry: {result['entry']:.5f}",
-                    f"Stop: {result['stop']:.5f}",
-                    f"Target: {result['target']:.5f} | RR: {result['rr']:.1f}:1",
-                    f"Position: {result['lot']:.2f} lots",
-                    f"Estimated stop risk: ${result['risk_usd']:.2f} | Risk budget: ${result['risk_budget']:.2f}"
-                ])
+def pair_block(res, frames, state, now):
+    lines = []
+    best = res['best']
+    age = f"{res['age_min']:.0f} min ago" if res['age_min'] is not None else 'n/a'
+    lines.append(f"{res['pair']} | price {fmt_px(res['price'])} | latest closed M5 candle {age}")
+    lines.append(f"  H4 trend: {res['h4_trend']}")
+    log = {'generated_utc': now.isoformat(timespec='seconds'), 'pair': res['pair']}
+    if res['stale']:
+        lines.append('  Decision: HOLD (market data is stale; the market is probably closed)')
+        log.update(status='HOLD')
+    elif best is None or best['status'] == 'NONE':
+        lines.append('  Decision: HOLD (no developing setup)')
+        log.update(status='HOLD')
+    else:
+        sc = best['scores']
+        sig_state = None
+        size = position_size(best['entry'], best['stop'], res['conversion']) if best.get('entry') is not None and best.get('stop') is not None else None
+        executable = best['status'] == 'SIGNAL' and size is not None and size['lots'] >= MIN_LOT
+        if executable:
+            sig_state, rec = apply_state(res['pair'], best, frames, state, now)
+        label = best['status']
+        if best['status'] == 'SIGNAL' and not executable:
+            label = 'WATCHLIST (valid setup; below minimum-lot risk limit)'
+        elif executable:
+            label = f"{best['side']} SIGNAL" + (' (already reported, still valid)' if sig_state == 'ACTIVE' else ' (issued earlier, validity window over)' if sig_state == 'EXPIRED' else '')
+        lines.append(f"  Decision: {label} | {best['strategy']} | score {best['score']}/100")
+        lines.append(f"  Score: H4 {sc['h4']}/20 | liquidity {sc['liquidity']}/20 | structure {sc['structure']}/20 | zone {sc['zone']}/15 | LTF confirmation {sc.get('ltf', 0)}/15 | room {sc.get('room', 0)}/10")
+        for n in best['notes']:
+            lines.append(f'    - {n}')
+        if best['status'] != 'SIGNAL' and best['missing']:
+            lines.append('  Still missing: ' + '; '.join(best['missing']))
+        log.update(status='SIGNAL' if executable else ('WATCHLIST' if best['status'] == 'SIGNAL' else best['status']), side=best['side'], strategy=best['strategy'], score=best['score'], state=sig_state or '')
+        if executable and sig_state in ('NEW', 'ACTIVE'):
+            rec = state[signal_key(res['pair'], best)]
+            lines.append('  Trade plan (approximate; verify spread, contract size and minimum lot with your broker):')
+            lines.append(f"    Side: {best['side']} | order: {best['entry_mode']}")
+            lines.append(f"    Entry: {fmt_px(best['entry'])}")
+            lines.append(f"    Stop loss: {fmt_px(best['stop'])}")
+            lines.append(f"    Take profit: {fmt_px(best['tp'])} (RR {best['rr']:.1f}:1)")
+            lines.append(f"    Issued: {rec['issued'][:16].replace('T', ' ')} UTC | EXPIRES: {rec['expires'][:16].replace('T', ' ')} UTC ({SIGNAL_VALID_HOURS:g}h validity; cancel if not filled by then)")
+            lines.append(f'    Status since issue: {outcome_since(frames, rec)}')
+            if size is None:
+                lines.append('    Size: unavailable (USD conversion missing)')
+            elif size['lots'] > 0:
+                lines.append(f"    Size for {RISK_PER_TRADE_PCT * 100:.1f}% risk of ${ACCOUNT_BALANCE:.2f} (${size['risk_cash']:.2f}): {size['lots']:.2f} lots ({size['units']} units)")
             else:
-                lines.append("Trade plan: None. No executable levels issued.")
-            if headlines:
-                lines.append("Recent headlines:")
-                lines.extend([f"- {title} ({score:+.2f}) {url}" for title, score, url in headlines[:5]])
-            log_signal(result)
+                lines.append(f"    Size: {RISK_PER_TRADE_PCT * 100:.1f}% of ${ACCOUNT_BALANCE:.2f} is ${size['risk_cash']:.2f}, which is below what the minimum {MIN_LOT:.2f} lot would risk here (about ${size['min_lot_loss']:.2f}, {size['min_lot_pct']:.0f}% of the balance). Skip it, or use an account/contract size where {MIN_LOT:.2f} lot risks no more than the budget.")
+            log.update(entry_mode=best['entry_mode'], entry=best['entry'], stop=best['stop'], target=best['tp'], lots=(size or {}).get('lots', ''), expires_utc=rec['expires'])
+        elif best['status'] == 'SIGNAL' and not executable:
+            if size is None:
+                lines.append('  No trade plan: USD conversion or valid position sizing is unavailable.')
+            else:
+                lines.append(f"  No trade plan: minimum {MIN_LOT:.2f} lot would risk about ${size['min_lot_loss']:.2f} ({size['min_lot_pct']:.1f}% of balance), above the {RISK_PER_TRADE_PCT * 100:.1f}% risk cap.")
+        elif executable and best['status'] == 'SIGNAL':
+            lines.append(f'  This setup was already issued and its {SIGNAL_VALID_HOURS:g}h validity window has ended; no new trade plan is given for it.')
+    score, heads = res['news']
+    if NEWSAPI_KEY:
+        lines.append(f'  News sentiment (context only): {sentiment_label(score)}')
+        for title, comp, url in heads[:3]:
+            lines.append(f'    - {title} ({comp:+.2f}) {url}')
+    log_signal(log)
+    return lines
+
+def build_report():
+    now = pd.Timestamp.now(tz='UTC')
+    state = load_state()
+    prune_state(state, now)
+    out = [f"MULTI-TIMEFRAME FOREX REPORT — {now.strftime('%Y-%m-%d %H:%M UTC')}", 'Strategy: liquidity-led H4/H1 context -> sweeps/runs/fakeouts, BOS/CHOCH, supply/demand, FVG, premium/discount, session liquidity and structure retests -> M15/M5 confirmation', f'Setups: reversal and continuation, scored out of 100 (signal needs {MIN_SCORE}+ plus every required element).', f'Risk: {RISK_PER_TRADE_PCT * 100:.1f}% of a ${ACCOUNT_BALANCE:.2f} reference balance; minimum {MIN_RR:g}:1 reward:risk.', f'Every signal is valid for {SIGNAL_VALID_HOURS:g} hours from issue. This report does not place trades.', '=' * 65, '']
+    for pair_name, base, quote in PAIRS:
+        try:
+            res, frames, error = analyze_pair(pair_name, base, quote)
+            if error:
+                out += [error, '']
+                continue
+            out += pair_block(res, frames, state, now)
+            out.append('')
         except Exception as exc:
-            logging.exception("Analysis failed for %s", pair)
-            lines.append(f"\n{pair}: analysis error — {redact(exc)}")
-    lines.append("\nSignals are research suggestions, not guaranteed predictions. Verify MT5 symbol specifications, spread, commission, slippage and minimum lot. Demo-test before live use.")
-    return "\n".join(lines)
+            logging.exception('Analysis failed for %s', pair_name)
+            out += [f'{pair_name}: analysis error — {redact(exc)}', '']
+    active = [(k, v) for k, v in state.items() if pd.Timestamp(v['expires']) > now]
+    if active:
+        out.append('Signals currently inside their validity window:')
+        for k, v in active:
+            out.append(f"  {v['pair']} {v['side']} ({v['strategy']}, score {v['score']}) entry {fmt_px(v['entry'])} stop {fmt_px(v['stop'])} target {fmt_px(v['tp'])} — expires {v['expires'][:16].replace('T', ' ')} UTC")
+        out.append('')
+    save_state(state)
+    out.append('IMPORTANT: Signals are rule-based research suggestions, not predictions. Test on a demo account and check spreads, slippage, contract size and minimum lot before any live use. Past backtest results do not guarantee future results.')
+    return '\n'.join(out) + '\n'
 
-
-def send_email(body, subject="Forex Price Action Analysis Report"):
+def send_email(body):
     if TEST_MODE:
-        logging.info("TEST_MODE enabled. Email suppressed.")
+        logging.info('TEST_MODE enabled — email suppressed.')
         return
     message = MIMEMultipart()
-    message["From"] = FROM_EMAIL
-    message["To"] = ", ".join(TO_EMAILS)
-    message["Subject"] = subject
-    message.attach(MIMEText(body, "plain", "utf-8"))
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
-        server.ehlo()
-        server.starttls()
-        server.ehlo()
-        server.login(FROM_EMAIL, APP_PASSWORD)
-        server.send_message(message)
-
-
-def evaluate_historical_trade(m5, index, direction, entry, stop, target, max_bars=48):
-    end = min(len(m5), index + max_bars + 1)
-    future = m5.iloc[index:end]
-    if future.empty:
-        return None
-    for _, candle in future.iterrows():
-        if direction == "BULLISH":
-            sl_hit = candle["low"] <= stop
-            tp_hit = candle["high"] >= target
-        else:
-            sl_hit = candle["high"] >= stop
-            tp_hit = candle["low"] <= target
-        if sl_hit:
-            return -1.0, "SL"
-        if tp_hit:
-            return MIN_RR, "TP"
-    last = float(future.iloc[-1]["close"])
-    risk = abs(entry - stop)
-    pnl_r = ((last - entry) / risk) if direction == "BULLISH" else ((entry - last) / risk)
-    return float(pnl_r), "TIME_EXIT"
-
-
-def backtest_pair(pair, m5):
-    m5 = m5.drop_duplicates("date").sort_values("date").reset_index(drop=True)
-    m15 = resample_ohlc(m5, "15min")
-    h1 = resample_ohlc(m5, "1h")
-    h4 = resample_ohlc(m5, "4h")
-    if min(len(m15), len(h1), len(h4), len(m5)) < 60:
-        return []
-    trades = []
-    start = max(500, int(len(m5) * 0.15))
-    for i in range(start, len(m5) - 50, 12):
-        stamp = m5.iloc[i]["date"]
-        frames = {
-            "M5": m5.iloc[:i+1].tail(500).reset_index(drop=True),
-            "M15": m15[m15["date"] <= stamp].tail(250).reset_index(drop=True),
-            "H1": h1[h1["date"] <= stamp].tail(250).reset_index(drop=True),
-            "H4": h4[h4["date"] <= stamp].tail(250).reset_index(drop=True)
-        }
-        if min(len(frames[x]) for x in frames) < 40:
-            continue
-        result = analyze_frames(frames, pair)
-        if result["decision"] not in ("BUY", "SELL") or result.get("entry") is None:
-            continue
-        direction = result["direction"]
-        entry = float(m5.iloc[i+1]["open"])
-        offset = entry - float(result["entry"])
-        stop = float(result["stop"]) + offset
-        target = float(result["target"]) + offset
-        risk = abs(entry - stop)
-        if risk <= 0:
-            continue
-        cost = BACKTEST_COST_PIPS * (0.01 if "JPY" in pair else 0.0001)
-        if direction == "BULLISH":
-            stop -= cost
-            target -= cost
-        else:
-            stop += cost
-            target += cost
-        outcome = evaluate_historical_trade(m5, i+1, direction, entry, stop, target)
-        if outcome is None:
-            continue
-        pnl_r, exit_reason = outcome
-        trades.append({
-            "date": str(m5.iloc[i+1]["date"]),
-            "pair": pair,
-            "setup": result.get("setup_type", ""),
-            "direction": direction,
-            "r": pnl_r,
-            "exit": exit_reason
-        })
-    return trades
-
-
-def summarize_trades(trades):
-    if not trades:
-        return {"trades": 0, "win_rate": 0, "profit_factor": 0, "net_r": 0, "max_drawdown_r": 0}
-    values = np.array([x["r"] for x in trades], dtype=float)
-    wins = values[values > 0]
-    losses = values[values < 0]
-    equity = np.cumsum(values)
-    peaks = np.maximum.accumulate(np.maximum(equity, 0))
-    drawdown = peaks - equity
-    gross_loss = abs(losses.sum())
-    return {
-        "trades": int(len(values)),
-        "wins": int((values > 0).sum()),
-        "losses": int((values < 0).sum()),
-        "win_rate": round(float((values > 0).mean() * 100), 2),
-        "profit_factor": round(float(wins.sum() / gross_loss), 2) if gross_loss else None,
-        "net_r": round(float(values.sum()), 2),
-        "average_r": round(float(values.mean()), 3),
-        "max_drawdown_r": round(float(drawdown.max()), 2)
-    }
-
-
-def run_backtest():
-    validate_config(False)
-    all_trades = []
-    errors = []
-    for pair, _, _ in PAIRS:
-        try:
-            history = download_history(pair, BACKTEST_YEARS)
-            trades = backtest_pair(pair, history)
-            all_trades.extend(trades)
-            logging.info("%s: %d historical trades evaluated.", pair, len(trades))
-        except Exception as exc:
-            errors.append(f"{pair}: {redact(exc)}")
-            logging.exception("Backtest failed for %s", pair)
-
-    if not all_trades:
-        raise RuntimeError("No backtest trades were generated. " + " | ".join(errors))
-    frame = pd.DataFrame(all_trades).sort_values("date").reset_index(drop=True)
-    split = int(len(frame) * 0.70)
-    development = frame.iloc[:split]
-    out_sample = frame.iloc[split:]
-    lines = [
-        f"TWO-YEAR PRICE ACTION BACKTEST — {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}",
-        f"Historical period requested: {BACKTEST_YEARS} years",
-        "Method: chronological 70% development / 30% out-of-sample split; no future candles are used for signal decisions.",
-        f"Assumed transaction cost: {BACKTEST_COST_PIPS:.1f} pip(s) per completed trade.",
-        "",
-        "DEVELOPMENT PERIOD",
-        json.dumps(summarize_trades(development.to_dict("records")), indent=2),
-        "",
-        "OUT-OF-SAMPLE PERIOD",
-        json.dumps(summarize_trades(out_sample.to_dict("records")), indent=2),
-        "",
-        "BY PAIR"
-    ]
-    for pair in [x[0] for x in PAIRS]:
-        subset = frame[frame["pair"] == pair]
-        lines.append(f"{pair}: {json.dumps(summarize_trades(subset.to_dict('records')))}")
-    lines.append("\nWALK-FORWARD SEQUENTIAL TEST WINDOWS")
-    for number, fold in enumerate(np.array_split(frame, 4), start=1):
-        lines.append(f"Window {number}: {json.dumps(summarize_trades(fold.to_dict('records')))}")
-    lines.append("\nBY SETUP TYPE")
-    for setup in ("REVERSAL", "CONTINUATION"):
-        subset = frame[frame["setup"] == setup]
-        lines.append(f"{setup}: {json.dumps(summarize_trades(subset.to_dict('records')))}")
-    lines.append("\nThis is a rule-based historical simulation, not proof of future profitability. Candle-based fills, spreads, commissions, swaps, broker execution and market-data quality can materially change results.")
-    report = "\n".join(lines)
-    with open("backtest_report.txt", "w", encoding="utf-8") as handle:
-        handle.write(report)
-    frame.to_csv("backtest_trades.csv", index=False)
-    print(report)
-    if FROM_EMAIL and APP_PASSWORD and TO_EMAILS and not TEST_MODE:
-        send_email(report, "Forex Two-Year Backtesting Report")
-
+    message['From'] = FROM_EMAIL
+    message['To'] = ', '.join(TO_EMAILS)
+    message['Subject'] = 'Multi-Timeframe Forex Analysis Report'
+    message.attach(MIMEText(body, 'plain', 'utf-8'))
+    try:
+        with smtplib.SMTP('smtp.gmail.com', 587, timeout=30) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(FROM_EMAIL, APP_PASSWORD)
+            server.send_message(message)
+        logging.info('Email sent successfully.')
+    except Exception as exc:
+        logging.error('Email delivery failed: %s', redact(exc))
+        raise
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--backtest", action="store_true")
-    args = parser.parse_args()
-    validate_config(not args.backtest)
-    if args.backtest:
-        run_backtest()
+    validate_config()
+    report = build_report()
+    print(report)
+    send_email(report)
+SPREAD = {'EUR/USD': 0.0001, 'GBP/USD': 0.00012, 'USD/JPY': 0.01, 'USD/CHF': 0.00015, 'AUD/USD': 0.00012, 'USD/CAD': 0.00015}
+PIP = {'USD/JPY': 0.01}
+MAX_HOLD_M5 = 5 * 288
+INTERVALS = {'H4': '4h', 'H1': '1h', 'M15': '15min', 'M5': '5min'}
+WARMUP_DAYS = 30
+
+def load_cache(path):
+    if not os.path.exists(path):
+        return None
+    df = pd.read_csv(path)
+    df['date'] = pd.to_datetime(df['date'], utc=True)
+    return df.sort_values('date').drop_duplicates('date', keep='last').reset_index(drop=True)
+
+def download(symbol, interval, start_ts, path, offline):
+    cached = load_cache(path)
+    if offline:
+        return cached
+    bound = start_ts
+    if cached is not None and len(cached) and (cached['date'].iloc[0] <= start_ts + pd.Timedelta(days=10)):
+        bound = cached['date'].iloc[-1]
+    end, parts, calls = (None, [], 0)
+    while True:
+        extra = {'end_date': end.strftime('%Y-%m-%d %H:%M:%S')} if end is not None else None
+        values, err = td_time_series(symbol, interval, 5000, extra)
+        calls += 1
+        time.sleep(TD_SLEEP_SECONDS)
+        if values is None:
+            print(f'    ! {symbol} {interval}: {redact(err)}')
+            break
+        df = values_to_df(values)
+        if df.empty:
+            break
+        parts.append(df)
+        oldest = df['date'].iloc[0]
+        if oldest <= bound or len(df) < 4900:
+            break
+        end = oldest - pd.Timedelta(seconds=1)
+    frames = ([cached] if cached is not None else []) + parts
+    if not frames:
+        return None
+    merged = pd.concat(frames).sort_values('date').drop_duplicates('date', keep='last').reset_index(drop=True)
+    merged = drop_incomplete_latest_candle(merged, interval)
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    merged.to_csv(path, index=False)
+    print(f"    {symbol} {interval}: {len(merged)} candles ({calls} API calls) {merged['date'].iloc[0].date()} -> {merged['date'].iloc[-1].date()}")
+    return merged
+
+def simulate(m5, sig, t_signal):
+    start = int(np.searchsorted(m5.t_open, t_signal, side='left'))
+    expiry = t_signal + np.timedelta64(int(SIGNAL_VALID_HOURS * 60), 'm')
+    bull = sig['dir'] == BULL
+    planned, stop, target = (float(sig['entry']), float(sig['stop']), float(sig['tp']))
+    filled, fill_k, fill_entry = (False, None, None)
+    exit_px, reason, exit_k = (None, None, None)
+    for k in range(start, m5.n):
+        if not filled and m5.t_open[k] >= expiry:
+            return {'result': 'EXPIRED', 'end': m5.t_open[k]}
+        if not filled:
+            if sig['entry_mode'] == 'MARKET':
+                fill_entry = float(m5.o[k])
+                if (fill_entry <= stop if bull else fill_entry >= stop) or (fill_entry >= target if bull else fill_entry <= target):
+                    return {'result': 'CANCELLED', 'end': m5.t_open[k]}
+                actual_risk = abs(fill_entry - stop)
+                actual_reward = target - fill_entry if bull else fill_entry - target
+                if actual_risk <= 0 or actual_reward / actual_risk < MIN_RR:
+                    return {'result': 'CANCELLED', 'end': m5.t_open[k]}
+                filled, fill_k = (True, k)
+            else:
+                touched = m5.l[k] <= planned if bull else m5.h[k] >= planned
+                if not touched:
+                    target_before_fill = m5.h[k] >= target if bull else m5.l[k] <= target
+                    if target_before_fill:
+                        return {'result': 'CANCELLED', 'end': m5.t_open[k]}
+                    continue
+                fill_entry = planned
+                filled, fill_k = (True, k)
+        risk = abs(fill_entry - stop)
+        if risk <= 0:
+            return {'result': 'CANCELLED', 'end': m5.t_open[k]}
+        sl_hit = m5.l[k] <= stop if bull else m5.h[k] >= stop
+        tp_hit = m5.h[k] >= target if bull else m5.l[k] <= target
+        if sl_hit:
+            exit_px, reason, exit_k = (stop, 'SL', k)
+            break
+        if tp_hit:
+            exit_px, reason, exit_k = (target, 'TP', k)
+            break
+        if k - fill_k >= MAX_HOLD_M5:
+            exit_px, reason, exit_k = (float(m5.c[k]), 'TIMEOUT', k)
+            break
+    if not filled:
+        return {'result': 'EXPIRED', 'end': m5.t_open[-1] if m5.n else t_signal}
+    if exit_k is None:
+        exit_k, exit_px, reason = (m5.n - 1, float(m5.c[-1]), 'DATA_END')
+    risk = abs(fill_entry - stop)
+    gross_r = (exit_px - fill_entry if bull else fill_entry - exit_px) / risk
+    return {'result': 'FILLED', 'reason': reason, 'fill_time': m5.t_open[fill_k], 'end': m5.t_close[exit_k], 'gross_r': gross_r, 'risk': risk, 'fill_entry': fill_entry}
+
+def run_pair(pair, frames, eval_start, extra_cost, balance=ACCOUNT_BALANCE, risk_pct=RISK_PER_TRADE_PCT):
+    ctx = Ctx(frames)
+    m15 = ctx.m15
+    pos = int(np.searchsorted(m15.t_close, to_np_time(eval_start), side='left'))
+    cache, used, trades = ({}, set(), [])
+    counts = {'signals': 0, 'expired': 0, 'cancelled': 0, 'untradeable': 0}
+    spread = SPREAD.get(pair, 0.0002) + extra_cost
+    while pos < m15.n:
+        t = m15.t_close[pos]
+        res = evaluate(ctx, t, cache)
+        best = res['best']
+        if best is None or best['status'] != 'SIGNAL':
+            pos += 1
+            continue
+        key = f"{best['dir']}|{best['strategy']}|{best['anchor']}"
+        if key in used:
+            pos += 1
+            continue
+        used.add(key)
+        counts['signals'] += 1
+        sim = simulate(ctx.m5, best, t)
+        if sim['result'] != 'FILLED':
+            counts['expired' if sim['result'] == 'EXPIRED' else 'cancelled'] += 1
+            pos = max(pos + 1, int(np.searchsorted(m15.t_close, sim['end'], side='left')))
+            continue
+        conversion = quote_to_usd(pair.split('/')[0], pair.split('/')[1], sim['fill_entry'])
+        size = position_size(sim['fill_entry'], best['stop'], conversion, balance, risk_pct)
+        if size is None or size['lots'] < MIN_LOT:
+            counts['untradeable'] += 1
+            pos = max(pos + 1, int(np.searchsorted(m15.t_close, sim['end'], side='left')))
+            continue
+        net_r = sim['gross_r'] - spread / sim['risk']
+        trades.append({'pair': pair, 'side': best['side'], 'strategy': best['strategy'], 'score': best['score'], 'signal_time': str(pd.Timestamp(t)), 'fill_time': str(pd.Timestamp(sim['fill_time'])), 'exit_time': str(pd.Timestamp(sim['end'])), 'entry_mode': best['entry_mode'], 'entry': sim['fill_entry'], 'planned_entry': best['entry'], 'stop': best['stop'], 'target': best['tp'], 'lots': size['lots'], 'exit_reason': sim['reason'], 'gross_r': round(sim['gross_r'], 3), 'cost_r': round(spread / sim['risk'], 3), 'r': round(net_r, 3), 'risk_in_pips': round(sim['risk'] / PIP.get(pair, 0.0001), 1)})
+        pos = max(pos + 1, int(np.searchsorted(m15.t_close, sim['end'], side='left')))
+    return (trades, counts)
+
+def stats(rs):
+    rs = np.asarray(rs, dtype=float)
+    if rs.size == 0:
+        return None
+    cum = np.cumsum(rs)
+    peak = np.maximum.accumulate(np.concatenate([[0.0], cum]))[1:]
+    gains, losses = (rs[rs > 0].sum(), -rs[rs < 0].sum())
+    return {'n': int(rs.size), 'win%': float((rs > 0).mean() * 100), 'avgR': float(rs.mean()), 'totalR': float(cum[-1]), 'PF': float(gains / losses) if losses > 0 else float('inf'), 'maxDD_R': float((peak - cum).max())}
+
+def fmt_stats(label, s):
+    if s is None:
+        return f'  {label:<24} no trades'
+    pf = 'inf' if math.isinf(s['PF']) else f"{s['PF']:.2f}"
+    return f"  {label:<24} n={s['n']:<4} win {s['win%']:5.1f}%  avgR {s['avgR']:+.2f}  totalR {s['totalR']:+7.1f}  PF {pf:>5}  maxDD {s['maxDD_R']:.1f}R"
+
+def dollar_curve(df, balance, risk_pct):
+    eq, peak, max_dd = (balance, balance, 0.0)
+    for r in df.sort_values('exit_time')['r']:
+        eq *= max(0.0, 1 + risk_pct * r)
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak)
+    return (eq, max_dd * 100)
+
+def backtest_report(trades_df, counts, args, data_info):
+    L = []
+    L.append('=' * 70)
+    L.append(f'BACKTEST  {args.years:g} years | MIN_SCORE {MIN_SCORE} | RR {MIN_RR:g}:1 | signal valid {SIGNAL_VALID_HOURS:g}h | spread costs included')
+    L.append('=' * 70)
+    for line in data_info:
+        L.append(line)
+    sig = sum((c['signals'] for c in counts.values()))
+    exp = sum((c['expired'] for c in counts.values()))
+    can = sum((c['cancelled'] for c in counts.values()))
+    untradeable = sum((c.get('untradeable', 0) for c in counts.values()))
+    L.append(f'Signals issued: {sig} | filled: {len(trades_df)} | expired unfilled: {exp} | cancelled before fill: {can} | excluded by minimum-lot risk cap: {untradeable}')
+    if trades_df.empty:
+        L.append('No filled trades in the tested period.')
+        return '\n'.join(L)
+    df = trades_df.copy()
+    df['exit_time'] = pd.to_datetime(df['exit_time'])
+    df['year_month'] = df['exit_time'].dt.to_period('M').astype(str)
+    L.append('')
+    L.append(fmt_stats('ALL TRADES', stats(df['r'])))
+    L.append('')
+    L.append('By pair:')
+    for k, g in df.groupby('pair'):
+        L.append(fmt_stats(k, stats(g['r'])))
+    L.append('By strategy:')
+    for k, g in df.groupby('strategy'):
+        L.append(fmt_stats(k, stats(g['r'])))
+    L.append('By side:')
+    for k, g in df.groupby('side'):
+        L.append(fmt_stats(k, stats(g['r'])))
+    L.append('By score bucket:')
+    for lo, hi in ((70, 79), (80, 89), (90, 100)):
+        g = df[(df['score'] >= lo) & (df['score'] <= hi)]
+        L.append(fmt_stats(f'score {lo}-{hi}', stats(g['r'])))
+    L.append('By period (stability check):')
+    mid = df['exit_time'].min() + (df['exit_time'].max() - df['exit_time'].min()) / 2
+    L.append(fmt_stats('first half', stats(df[df['exit_time'] <= mid]['r'])))
+    L.append(fmt_stats('second half', stats(df[df['exit_time'] > mid]['r'])))
+    for y, g in df.groupby(df['exit_time'].dt.year):
+        L.append(fmt_stats(f'year {y}', stats(g['r'])))
+    L.append('Exit reasons: ' + ', '.join((f'{k}={v}' for k, v in df['exit_reason'].value_counts().items())))
+    end_eq, dd = dollar_curve(df, args.balance, args.risk)
+    L.append('')
+    L.append(f'Theoretical compounded equity at {args.risk * 100:.1f}% risk per trade: ${args.balance:.2f} -> ${end_eq:.2f}, max drawdown {dd:.1f}%')
+    L.append('This compounded curve is an R-based illustration, not a broker-executable result; actual lot rounding, minimum volume, margin and contract specifications can change it.')
+    L.append('')
+    L.append('Read this carefully:')
+    L.append('  * Thresholds were not optimised on this data, but you are still seeing one historical path.')
+    L.append('  * Compare the first and second half. A strategy that only works in one half is fragile.')
+    L.append('  * Signals below the configured minimum-lot risk budget are excluded from executable backtest trades.')
+    L.append('  * Real fills are worse than the spread model (slippage, news spikes, rejected orders).')
+    L.append('  * Fewer than ~100 trades means the averages above are statistically weak.')
+    return '\n'.join(L)
+
+def backtest_main():
+    ap = argparse.ArgumentParser(description='Forex scanner and backtester. Use --backtest for the backtest.', formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--years', type=float, default=2.0)
+    ap.add_argument('--pairs', default='', help='comma list, e.g. "EUR/USD,GBP/USD" (default: all)')
+    ap.add_argument('--cache-dir', default='backtest_cache')
+    ap.add_argument('--out-dir', default='backtest_output')
+    ap.add_argument('--offline', action='store_true', help='use cached candles only')
+    ap.add_argument('--balance', type=float, default=ACCOUNT_BALANCE)
+    ap.add_argument('--risk', type=float, default=RISK_PER_TRADE_PCT)
+    ap.add_argument('--extra-cost-pips', type=float, default=0.0, help='extra slippage per trade, in pips')
+    args = ap.parse_args()
+    if not args.offline and (not TD_API_KEY):
+        sys.exit('TD_API_KEY is not set (or use --offline with a populated --cache-dir).')
+    wanted = {p.strip().upper() for p in args.pairs.split(',') if p.strip()}
+    pairs = [p for p in PAIRS if not wanted or p[0] in wanted]
+    end_ts = pd.Timestamp.now(tz='UTC')
+    eval_start = end_ts - pd.Timedelta(days=round(365.25 * args.years))
+    data_start = eval_start - pd.Timedelta(days=WARMUP_DAYS)
+    all_trades, counts, info = ([], {}, [])
+    for pair, base, quote in pairs:
+        print(f'{pair}:')
+        frames, ok = ({}, True)
+        for tf, interval in INTERVALS.items():
+            path = os.path.join(args.cache_dir, f'{base}{quote}_{interval}.csv')
+            df = download(pair, interval, data_start, path, args.offline)
+            if df is None or df.empty:
+                print(f'    no data for {pair} {interval}; skipping pair')
+                ok = False
+                break
+            frames[tf] = df[df['date'] >= data_start].reset_index(drop=True)
+        if not ok:
+            continue
+        span_start = frames['M5']['date'].iloc[0]
+        gap = (span_start - data_start).days
+        info.append(f"{pair}: M5 data from {span_start.date()} to {frames['M5']['date'].iloc[-1].date()}" + (f'  (WARNING: {gap} days shorter than requested)' if gap > 10 else ''))
+        t0 = time.time()
+        pip = PIP.get(pair, 0.0001)
+        trades, cnt = run_pair(pair, frames, max(eval_start, span_start + pd.Timedelta(days=WARMUP_DAYS)), args.extra_cost_pips * pip, args.balance, args.risk)
+        counts[pair] = cnt
+        all_trades += trades
+        print(f"    {len(trades)} trades, {cnt['signals']} signals ({time.time() - t0:.0f}s)")
+    df = pd.DataFrame(all_trades)
+    os.makedirs(args.out_dir, exist_ok=True)
+    text = backtest_report(df, counts, args, info)
+    print('\n' + text)
+    if not df.empty:
+        df.sort_values('signal_time').to_csv(os.path.join(args.out_dir, 'backtest_trades.csv'), index=False)
+    with open(os.path.join(args.out_dir, 'backtest_summary.txt'), 'w', encoding='utf-8') as handle:
+        handle.write(text + '\n')
+    print(f'\nSaved to {args.out_dir}/')
+if __name__ == '__main__':
+    if '--backtest' in sys.argv:
+        sys.argv.remove('--backtest')
+        backtest_main()
     else:
-        report = live_report()
-        print(report)
-        send_email(report)
-
-
-if __name__ == "__main__":
-    main()
+        main()
