@@ -588,7 +588,7 @@ def ltf_stage(ctx, cand, i15, i5):
     c['missing'] = list(cand['missing'])
     c['notes'] = list(cand['notes'])
     c['scores'] = dict(cand['scores'], ltf=0, room=0)
-    c.update(entry=None, stop=None, tp=None, rr=None, entry_mode=None, room_r=None, invalid=None)
+    c.update(entry=None, stop=None, tp=None, rr=None, entry_mode=None, room_r=None, room_note=None, invalid=None)
     z, d = (cand['zone'], cand['dir'])
     bull = d == BULL
     a1 = cand['a1']
@@ -658,7 +658,18 @@ def ltf_stage(ctx, cand, i15, i5):
         if m.any():
             tgt = float(px[m].min() if bull else px[m].max())
             room_r = abs(tgt - entry) / risk
-    c['scores']['room'] = 10 if room_r is None or room_r >= MIN_RR else 5 if room_r >= 2.0 else 0
+    if room_r is None:
+        c['scores']['room'] = 5
+        c['room_note'] = 'No opposing swing level found in the lookback; available room is unverified.'
+    elif room_r >= MIN_RR:
+        c['scores']['room'] = 10
+        c['room_note'] = f'Nearest opposing swing leaves approximately {room_r:.1f}R of room.'
+    elif room_r >= 2.0:
+        c['scores']['room'] = 5
+        c['room_note'] = f'Nearest opposing swing leaves approximately {room_r:.1f}R; below the 3R target.'
+    else:
+        c['scores']['room'] = 0
+        c['room_note'] = f'Nearest opposing swing leaves only {room_r:.1f}R; insufficient room for the 3R target.'
     c['room_r'] = room_r
     c.update(entry=float(entry), stop=float(stop), tp=float(tp), rr=MIN_RR, entry_mode=mode)
     return _finish(c)
@@ -717,6 +728,23 @@ STALE_MINUTES = float(os.environ.get('STALE_MINUTES', STALE_MINUTES))
 TIMEFRAMES = {'H4': ('4h', 300, 240), 'H1': ('1h', 500, 60), 'M15': ('15min', 400, 15), 'M5': ('5min', 600, 5)}
 INTERVAL_MINUTES = {'5min': 5, '15min': 15, '30min': 30, '1h': 60, '4h': 240, '1day': 1440}
 CURRENCY_NEWS_KEYWORDS = {'EUR': ['euro', 'European Central Bank'], 'USD': ['US dollar', 'Federal Reserve'], 'GBP': ['British pound', 'Bank of England'], 'JPY': ['Japanese yen', 'Bank of Japan'], 'CHF': ['Swiss franc', 'Swiss National Bank'], 'AUD': ['Australian dollar', 'Reserve Bank of Australia'], 'CAD': ['Canadian dollar', 'Bank of Canada']}
+CURRENCY_NEWS_ANCHORS = {
+    'EUR': ('euro', 'eurozone', 'euro area', 'european central bank', 'ecb'),
+    'USD': ('us dollar', 'u.s. dollar', 'united states dollar', 'federal reserve', 'fed', 'usd', 'us treasury'),
+    'GBP': ('british pound', 'pound sterling', 'sterling', 'bank of england', 'gbp'),
+    'JPY': ('japanese yen', 'yen', 'bank of japan', 'boj', 'jpy'),
+    'CHF': ('swiss franc', 'franc', 'swiss national bank', 'snb', 'chf'),
+    'AUD': ('australian dollar', 'aussie dollar', 'reserve bank of australia', 'rba', 'aud'),
+    'CAD': ('canadian dollar', 'loonie', 'bank of canada', 'boc', 'cad')
+}
+NEWS_MACRO_TERMS = (
+    'inflation', 'interest rate', 'interest rates', 'rate cut', 'rate hike', 'central bank',
+    'monetary policy', 'economic', 'economy', 'gdp', 'employment', 'unemployment', 'jobs report',
+    'payroll', 'pmi', 'bond yield', 'bond yields', 'yield', 'forex', 'foreign exchange',
+    'exchange rate', 'currency', 'currencies', 'trade balance', 'exports', 'imports',
+    'growth', 'recession', 'policy decision', 'rate decision', 'strengthens', 'weakens',
+    'rallies', 'slides', 'surges', 'falls', 'gains', 'currency market'
+)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
 _news_client = None
 _vader = None
@@ -730,8 +758,10 @@ def validate_config():
         raise ValueError('Missing required environment variable: TD_API_KEY')
     if ACCOUNT_BALANCE <= 0 or not 0 < RISK_PER_TRADE_PCT < 1:
         raise ValueError('ACCOUNT_BALANCE must be positive and RISK_PER_TRADE_PCT must be between 0 and 1.')
-    if CONTRACT_SIZE <= 0 or MIN_RR <= 0:
-        raise ValueError('CONTRACT_SIZE and MIN_RR must be positive.')
+    if CONTRACT_SIZE <= 0:
+        raise ValueError('CONTRACT_SIZE must be positive.')
+    if MIN_RR < 3.0:
+        raise ValueError('MIN_RR cannot be below 3.0:1.')
 
 def redact(value):
     text = str(value)
@@ -930,7 +960,15 @@ def _get_news():
             logging.warning('vaderSentiment is not installed; news sentiment disabled')
     return (_news_client, _vader)
 
-def fetch_news_for_keyword(keyword, hours=72, page_size=6):
+def relevant_currency_article(currency, title, description):
+    combined = f'{title} {description}'.lower()
+    anchors = CURRENCY_NEWS_ANCHORS.get(currency, ())
+    has_currency_reference = any(term in combined for term in anchors)
+    has_macro_context = any(term in combined for term in NEWS_MACRO_TERMS)
+    return has_currency_reference and has_macro_context
+
+
+def fetch_news_for_keyword(keyword, currency, hours=72, page_size=6):
     client, vader = _get_news()
     if client is None or vader is None:
         return (None, [])
@@ -941,8 +979,9 @@ def fetch_news_for_keyword(keyword, hours=72, page_size=6):
         scores, heads = ([], [])
         for art in response.get('articles', []):
             title = (art.get('title') or '').strip()
-            text = f"{title} {(art.get('description') or '').strip()}".strip()
-            if not text:
+            description = (art.get('description') or '').strip()
+            text = f'{title} {description}'.strip()
+            if not text or not relevant_currency_article(currency, title, description):
                 continue
             comp = vader.polarity_scores(text)['compound']
             scores.append(comp)
@@ -957,17 +996,17 @@ def currency_sentiment(ccy):
         return _currency_news_cache[ccy]
     scores, heads, seen = ([], [], set())
     for kw in CURRENCY_NEWS_KEYWORDS.get(ccy, [ccy])[:NEWS_MAX_KEYWORDS_PER_CCY]:
-        avg, arts = fetch_news_for_keyword(kw, hours=NEWS_LOOKBACK_HOURS)
+        _, arts = fetch_news_for_keyword(kw, ccy, hours=NEWS_LOOKBACK_HOURS)
         if _news_client is not None:
             time.sleep(NEWS_SLEEP_SECONDS)
-        if avg is not None:
-            scores.append(avg)
         for title, comp, url in arts:
-            if url and url in seen:
+            key = url or title.casefold()
+            if key in seen:
                 continue
-            seen.add(url)
+            seen.add(key)
+            scores.append(comp)
             heads.append((f'[{ccy}] {title}', comp, url))
-    res = (sum(scores) / len(scores) if scores else None, heads[:4])
+    res = (float(np.mean(scores)) if scores else None, heads[:4])
     _currency_news_cache[ccy] = res
     return res
 
@@ -1048,6 +1087,8 @@ def pair_block(res, frames, state, now):
             label = f"{best['side']} SIGNAL" + (' (already reported, still valid)' if sig_state == 'ACTIVE' else ' (issued earlier, validity window over)' if sig_state == 'EXPIRED' else '')
         lines.append(f"  Decision: {label} | {best['strategy']} | score {best['score']}/100")
         lines.append(f"  Score: H4 {sc['h4']}/20 | liquidity {sc['liquidity']}/20 | structure {sc['structure']}/20 | zone {sc['zone']}/15 | LTF confirmation {sc.get('ltf', 0)}/15 | room {sc.get('room', 0)}/10")
+        if best.get('room_note'):
+            lines.append(f"  Room assessment: {best['room_note']}")
         for n in best['notes']:
             lines.append(f'    - {n}')
         if best['status'] != 'SIGNAL' and best['missing']:
